@@ -142,6 +142,37 @@ def selftest():
         r = retrieve(td, "unrelated text", ["src\\auth\\session.ts"])  # backslash input
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
         assert retrieve(td, "nothing relevant here", [])["coverage"] == "none"
+
+        # Test score-desc/path-asc sort order and top-n cap
+        doc2 = ("---\n"
+                "name: z-doc\n"
+                "triggers:\n"
+                '  keywords: [session, token]\n'
+                "---\n"
+                "Body.\n")
+        doc3 = ("---\n"
+                "name: a-doc\n"
+                "triggers:\n"
+                '  keywords: [session, token]\n'
+                "---\n"
+                "Body.\n")
+        with open(os.path.join(td, "traps", "z.md"), "w", encoding="utf-8") as f:
+            f.write(doc2)
+        with open(os.path.join(td, "traps", "a.md"), "w", encoding="utf-8") as f:
+            f.write(doc3)
+        # Test score-desc: all have score 2 now, verify path-asc sort
+        r = retrieve(td, "session token", [])
+        assert len(r["docs"]) == 3
+        assert r["docs"][0]["score"] == 2
+        # Among score 2, path should be sorted ascending (a < auth < z)
+        paths = [r["docs"][i]["path"] for i in range(3)]
+        assert paths == sorted(paths)
+        # Test top-n cap: add more docs and cap at top_n=2
+        for i in range(10):
+            with open(os.path.join(td, "traps", f"doc{i}.md"), "w", encoding="utf-8") as f:
+                f.write(f"---\nname: doc{i}\ntriggers:\n  keywords: [token]\n---\nBody.\n")
+        r = retrieve(td, "token", [], top_n=2)
+        assert len(r["docs"]) == 2  # capped at top_n
     print("kb_retrieve selftest OK")
 
 
