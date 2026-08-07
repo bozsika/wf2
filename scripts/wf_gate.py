@@ -3,6 +3,8 @@
 
 Mechanical only -- no model judgment. Python 3 stdlib only. JSON on stdout."""
 import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -95,6 +97,21 @@ def selftest():
         assert os.path.isfile(os.path.join(kb, "guidance", "fresh.md"))
         with open(os.path.join(kb, "traps", "existing.md"), encoding="utf-8") as f:
             assert "dark" in f.read()  # update actually landed
+
+        # Test CLI no-staged-dir behavior: flag omitted
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main([])
+        result = json.loads(out.getvalue())
+        assert result == {"written": [], "rejected": [], "note": "no staged dir"}
+
+        # Test CLI no-staged-dir behavior: flag points to non-existent directory
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["--staged-dir", os.path.join(td, "nonexistent")])
+        result = json.loads(out.getvalue())
+        assert result == {"written": [], "rejected": [], "note": "no staged dir"}
+
     print("wf_gate selftest OK")
 
 
