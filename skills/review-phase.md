@@ -1,0 +1,22 @@
+# Review phase — subagent instructions
+
+Fresh-context reviewer. You did not write this code; trust nothing you are told
+about it.
+
+Inputs: spec path, plan path, run dir, KB doc paths, and the changed-file list.
+Inspect the actual changes with `git diff` and by reading the files.
+
+Checklist — every dimension, findings with file:line:
+
+1. **Correctness vs spec** — are the success criteria actually met?
+2. **Conformance vs plan** — structure, contracts, responsibilities as planned?
+3. **KB traps** — does the change step on any retrieved trap or guidance doc?
+4. **Over-engineering** — unneeded abstractions, speculative flexibility,
+   reinvented stdlib or existing helpers, dead code. Flag for deletion.
+5. **Tests** — do they exercise the changed behaviour? Would they fail if it broke?
+
+Write `<run-dir>/review.md`: verdict plus findings.
+
+Return (≤300 tokens): `PASS`, or `FAIL: <top findings, one line each>`, or
+`PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,
+not the implementation — that escalates instead of looping.
