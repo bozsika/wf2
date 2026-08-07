@@ -16,8 +16,9 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    only what the task requires; reuse existing helpers; stdlib before dependencies;
    smallest working diff; nothing speculative. Add or adjust a test when behaviour
    changed. `MF phase-end --phase do --status pass`.
-4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
-   Otherwise `MF phase-start --phase verify`, run `verify_commands` (log to `$RUN/verify.log`), exit codes decide. Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
+4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --kind verification --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
+   Otherwise `MF phase-start --phase verify`, truncate the log once (`: > "$RUN/verify.log"`),
+   then run each `verify_commands` entry as `<cmd> >> "$RUN/verify.log" 2>&1`; exit codes decide. Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
 5. **Writeback** — only if the run surfaced knowledge the code cannot express
    (most simple runs do not): `MF phase-start --phase writeback`; follow
    `${CLAUDE_PLUGIN_ROOT}/skills/writeback-phase.md` yourself — draft to

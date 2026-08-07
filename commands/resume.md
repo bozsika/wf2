@@ -29,16 +29,17 @@ Branch on `status`:
   re-run that phase with the same attempt number; otherwise continue with the next
   phase in pipeline order. Epic: also read `subtasks`; resume every unfinished
   subtask the same way, then continue the epic sequence.
-- **waiting_user**: show `waiting.question` and ask the user now.
-  - If the wait is an **escalation** (matching entry in `escalations`): save the
-    answer to `$RUN/escalation-answer.md`, `MF set-status --status running`, and
-    re-run the phase that escalated with that file as an extra input.
-  - Verification wait, answer = pass: record verify if absent (`MF phase-start
+- **waiting_user**: show `waiting.question` and ask the user now. Branch on
+  `waiting.kind` (never on the `escalations` list — it is append-only history).
+  - `waiting.kind` = **escalation**: save the answer to `$RUN/escalation-answer.md`,
+    `MF set-status --status running`, and re-run the phase that escalated (the
+    last `escalations` entry) with that file as an extra input.
+  - `waiting.kind` = **verification**, answer = pass: record verify if absent (`MF phase-start
     --phase verify --attempt <A>` then `MF phase-end --phase verify --attempt <A>
     --status pass`), `MF set-verification --source user`, `MF set-status --status
     running`, continue with writeback. Epic: this is the epic verdict — continue
     at epic writeback.
-  - Verification wait, answer = fail: save the user's notes to `$RUN/verify.log`;
+  - `waiting.kind` = **verification**, answer = fail: save the user's notes to `$RUN/verify.log`;
     if attempts remain, continue the loop at implement (next attempt); else
     `MF set-status --status skipped` and report.
 - **skipped**: summarize the recorded failures from the manifest, ask whether to

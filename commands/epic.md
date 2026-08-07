@@ -7,7 +7,7 @@ argument-hint: <spec-file> [--user-verify]
 
 Arguments: `$ARGUMENTS` — epic spec file, plus optional `--user-verify`.
 
-**First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` — subtasks run that pipeline, and its shorthand (`SCRIPTS`/`SKILLS`/`MF`) and **Orchestrator discipline (binding)** apply here verbatim: never read code, KB doc bodies, or diffs; fresh subagent per heavy phase; ~300-token returns; manifest write on every transition; record agent tokens from Task tool results.
+**First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` — subtasks run that pipeline, and its shorthand (`SCRIPTS`/`SKILLS`/`MF`) and **Orchestrator discipline (binding)** apply here verbatim: never read code, KB doc bodies, or diffs; fresh subagent per heavy phase; dispatch each phase with its `phase_agents` agent as `subagent_type` (`decompose` and `integrate-verify` included); ~300-token returns; manifest write on every transition; record agent tokens from Task tool results.
 
 ## Setup
 
@@ -40,9 +40,9 @@ Repeat until no subtask is `pending`:
 
 > Read and follow `$SKILLS/verify-phase.md`. Scope: cross-subtask integration. Epic spec: `$RUN/spec.md`; subtask specs: `$RUN/subtasks/*/spec.md`. Verify commands: <config `verify_commands`>; tools: <config `phase_tools.verify`>. Output: `$RUN/integrate.md`.
 
-`MF phase-end` with its verdict. On `FAIL` → escalate (add-escalation + `set-status waiting_user`, tell the user, stop) — there is no epic-level retry loop.
+`MF phase-end` with its verdict. On `FAIL` → escalate (add-escalation + `set-status --status waiting_user --kind escalation`, tell the user, stop) — there is no epic-level retry loop.
 
-With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$RUN" --status waiting_user --question "<what to check across the epic>"`, tell the user to answer via `/wf:resume <epic-id>`, **stop**. The user's answer is the verdict **for the epic**, not per subtask.
+With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$RUN" --status waiting_user --kind verification --question "<what to check across the epic>"`, tell the user to answer via `/wf:resume <epic-id>`, **stop**. The user's answer is the verdict **for the epic**, not per subtask.
 
 ## 4 — Writeback
 

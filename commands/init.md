@@ -9,17 +9,50 @@ overwrite.
 
 - Directories: `.claude/kb/decisions/`, `.claude/kb/vocabulary/`,
   `.claude/kb/guidance/`, `.claude/kb/traps/`, `.claude/wf/runs/`,
-  `.claude/wf/specs/`.
+  `.claude/wf/specs/`, `.claude/agents/`.
 - `.claude/wf/config.json`:
 
       {
         "spec_source": "manual",
         "plan_topics": [],
         "phase_tools": { "research": [], "verify": [] },
+        "phase_agents": {
+          "research": "wf-phase",
+          "decompose": "wf-deep",
+          "plan": "wf-deep",
+          "implement": "wf-phase",
+          "review": "wf-deep",
+          "verify": "wf-cheap",
+          "integrate-verify": "wf-phase",
+          "writeback": "wf-cheap"
+        },
         "verify_commands": [],
         "loop_limit": 3,
         "agent_token_budget": 100000
       }
+
+- Three agent files in `.claude/agents/` — frontmatter is where a phase's model
+  and effort live; all three share the same body:
+
+      ---
+      name: wf-phase
+      description: Runs one workflow-system pipeline phase. Dispatched by /wf:* commands, not for direct invocation.
+      model: sonnet
+      effort: high
+      ---
+      Read and follow the phase skill file named in your prompt, exactly. Return at
+      most ~300 tokens; the artifacts you write carry the detail.
+
+  `wf-deep.md`: same, with `name: wf-deep`, `model: opus`, `effort: high` — for
+  the phases where an error is expensive (a wrong plan escalates; a missed bug
+  in review costs a full implement retry). `wf-cheap.md`: same, with
+  `name: wf-cheap`, `model: haiku`, `effort: low` — for mechanical phases.
+
+  To tune a phase, edit an agent's `model`/`effort` or add another agent file and
+  point the phase at it in `phase_agents`. A phase with no entry runs on the
+  default subagent instead. Fable is deliberately not in the default map (2×
+  opus pricing) — add an opt-in agent for a genuinely hard epic's plan/decompose
+  if ever needed.
 
 - `.claude/kb/README.md` — copy verbatim:
 
@@ -53,4 +86,6 @@ Then sanity-run:
 (expect coverage `none` on a fresh KB).
 
 Report what was created and suggest filling `verify_commands` first — that is
-what makes the verify phase real.
+what makes the verify phase real. Mention the phase→agent split (deep opus/high
+for decompose/plan/review, sonnet/high default, haiku/low for verify/writeback)
+and that per-phase model and effort live in the agent files, not in config.json.

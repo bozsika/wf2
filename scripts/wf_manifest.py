@@ -85,7 +85,12 @@ def cmd_set_status(a):
     m = load(a.run_dir)
     m["status"] = a.status
     if a.status == "waiting_user":
-        m["waiting"] = {"question": a.question or "", "context": a.context or ""}
+        # kind disambiguates the wait for resume: `escalations` is append-only, so
+        # a past escalation must not make a later verification wait look like one
+        if not a.kind:
+            raise SystemExit("waiting_user requires --kind escalation|verification")
+        m["waiting"] = {"kind": a.kind,
+                        "question": a.question or "", "context": a.context or ""}
     else:
         m["waiting"] = None
     save(a.run_dir, m)
@@ -153,8 +158,14 @@ def selftest():
         m = load(run)
         assert m["kb"]["docs"] == ["kb/traps/a.md", "kb/guidance/b.md"]
         assert m["kb"]["bytes"] == 1400 and m["kb"]["coverage"] == "matched"
-        main(["set-status", "--run-dir", run, "--status", "waiting_user", "--question", "ok?"])
-        assert load(run)["waiting"]["question"] == "ok?"
+        try:
+            main(["set-status", "--run-dir", run, "--status", "waiting_user", "--question", "ok?"])
+            assert False, "waiting_user without --kind must fail loud"
+        except SystemExit as e:
+            assert "requires --kind" in str(e)
+        main(["set-status", "--run-dir", run, "--status", "waiting_user",
+              "--question", "ok?", "--kind", "verification"])
+        assert load(run)["waiting"] == {"kind": "verification", "question": "ok?", "context": ""}
         main(["set-status", "--run-dir", run, "--status", "done"])
         assert load(run)["waiting"] is None
         main(["add-escalation", "--run-dir", run, "--phase", "review", "--reason", "plan wrong"])
@@ -267,7 +278,8 @@ def main(argv=None):
         ("--append", {"action": "store_true"}))
     add("set-status", cmd_set_status,
         ("--status", {"required": True, "choices": ["running", "done", "skipped", "waiting_user"]}),
-        ("--question", {}), ("--context", {}))
+        ("--question", {}), ("--context", {}),
+        ("--kind", {"choices": ["escalation", "verification"]}))
     add("add-escalation", cmd_add_escalation,
         ("--phase", {"required": True}), ("--reason", {"required": True}))
     add("set-verification", cmd_set_verification,

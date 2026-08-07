@@ -11,7 +11,10 @@ def find_manifests(runs_dir):
     for root, _dirs, files in os.walk(runs_dir):
         if "manifest.json" in files:
             with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
-                out.append(json.load(f))
+                m = json.load(f)
+            rel = os.path.relpath(root, runs_dir).replace("\\", "/")
+            m["_subtask"] = "subtasks" in rel.split("/")  # nested under an epic run
+            out.append(m)
     return out
 
 
@@ -36,12 +39,9 @@ def report(manifests, token_budget=100000):
     per_phase, violations, wall_run = {}, [], []
     retry_spend = first_spend = 0
     for m in manifests:
-        starts = [p["started"] for p in m.get("phases", []) if p.get("started")]
-        ends = [p["ended"] for p in m.get("phases", []) if p.get("ended")]
-        if starts and ends:
-            d = secs(min(starts), max(ends))
-            if d is not None:
-                wall_run.append(d)
+        # run wall-clock = sum of phase durations (active time); gaps between
+        # phases -- notably waiting_user, i.e. user think-time -- are excluded
+        run_wall, has_wall = 0.0, False
         for p in m.get("phases", []):
             t = p.get("agent_tokens") or 0
             if p.get("attempt", 1) > 1:
@@ -54,19 +54,32 @@ def report(manifests, token_budget=100000):
             d = secs(p.get("started"), p.get("ended"))
             if d is not None:
                 st["wall_s"] += d
+                run_wall += d
+                has_wall = True
             if t > token_budget:
                 violations.append({"run": m.get("id"), "phase": p["phase"],
                                    "attempt": p.get("attempt"), "tokens": t})
+        if has_wall:
+            wall_run.append(run_wall)
 
     by_status, by_workflow = {}, {}
     for m in manifests:
-        for key, bucket in ((m.get("status"), by_status), (m.get("workflow"), by_workflow)):
-            b = bucket.setdefault(key, {"runs": 0, "tokens": 0})
+        b = by_status.setdefault(m.get("status"), {"runs": 0, "tokens": 0})
+        b["runs"] += 1
+        b["tokens"] += toks(m)
+        # subtask spend rolls up under "epic" (not "task") so cost per workflow
+        # kind reflects what an epic actually costs; subtasks add no run count
+        wf = "epic" if m.get("_subtask") else m.get("workflow")
+        b = by_workflow.setdefault(wf, {"runs": 0, "tokens": 0})
+        if not m.get("_subtask"):
             b["runs"] += 1
-            b["tokens"] += toks(m)
+        b["tokens"] += toks(m)
     for bucket in (by_status, by_workflow):
         for b in bucket.values():
-            b["avg_tokens"] = round(b["tokens"] / b["runs"])
+            b["avg_tokens"] = round(b["tokens"] / b["runs"]) if b["runs"] else None
+
+    esc = [m for m in manifests if m.get("escalations")]
+    esc_tokens = sum(toks(m) for m in esc)
 
     total = retry_spend + first_spend
     return {
@@ -85,6 +98,8 @@ def report(manifests, token_budget=100000):
             "total": total, "avg_per_run": round(total / n),
             "retry_spend": retry_spend, "first_attempt_spend": first_spend,
             "per_phase": per_phase, "by_status": by_status, "by_workflow": by_workflow,
+            "escalated": {"runs": len(esc), "tokens": esc_tokens,
+                          "avg_tokens": round(esc_tokens / len(esc)) if esc else None},
         },
         "kb": {
             "avg_docs_per_run": round(sum(
@@ -118,6 +133,8 @@ def selftest():
                  "agent_tokens": 1000,
                  "started": "2026-08-07T10:00:00+00:00", "ended": "2026-08-07T10:05:00+00:00"}],
             "escalations": [], "verification_source": "auto"})
+        # 20-min gap between phases (a waiting_user stretch): run wall-clock must
+        # sum phase durations (600+600=1200), not span min..max (2400)
         write_manifest("r2", {
             "id": "r2", "workflow": "task", "status": "skipped",
             "kb": {"docs": [], "coverage": "none", "bytes": 0},
@@ -127,11 +144,19 @@ def selftest():
                  "started": "2026-08-07T10:00:00+00:00", "ended": "2026-08-07T10:10:00+00:00"},
                 {"phase": "implement", "attempt": 2, "status": "fail",
                  "agent_tokens": 3000,
-                 "started": "2026-08-07T10:10:00+00:00", "ended": "2026-08-07T10:20:00+00:00"}],
+                 "started": "2026-08-07T10:30:00+00:00", "ended": "2026-08-07T10:40:00+00:00"}],
             "escalations": [{"phase": "review", "reason": "plan wrong"}],
             "verification_source": "user"})
 
-        # Test nested manifest (recursive walk)
+        # Epic + nested subtask manifest (recursive walk; subtask tokens roll up to "epic")
+        write_manifest("epic1", {
+            "id": "epic1", "workflow": "epic", "status": "done",
+            "kb": {"docs": [], "coverage": "matched", "bytes": 0},
+            "phases": [
+                {"phase": "decompose", "attempt": 1, "status": "pass",
+                 "agent_tokens": 700,
+                 "started": "2026-08-07T11:00:00+00:00", "ended": "2026-08-07T11:02:00+00:00"}],
+            "escalations": [], "verification_source": "auto"})
         write_manifest("epic1/subtasks/1", {
             "id": "r3", "workflow": "task", "status": "done",
             "kb": {"docs": ["x", "y"], "coverage": "matched", "bytes": 500},
@@ -161,9 +186,8 @@ def selftest():
                  "started": "malformed-timestamp", "ended": "2026-08-07T13:05:00+00:00"}],
             "escalations": [], "verification_source": "auto"})
 
-        # Test first_attempt_pass status condition independently and null agent_tokens gracefully handled
-        # status=running (not "done") with all phases at attempt=1 and agent_tokens=null
-        # This fixture independently exercises the status check; if deleted, first_attempt_pass would be 4/6 instead of 3/6
+        # status=running with all phases attempt=1 and agent_tokens=null:
+        # exercises the status condition of first_attempt_pass and null-token handling
         write_manifest("r6", {
             "id": "r6", "workflow": "task", "status": "running",
             "kb": {"docs": [], "coverage": None, "bytes": 0},
@@ -174,67 +198,50 @@ def selftest():
             "escalations": [], "verification_source": "auto"})
 
         r = report(find_manifests(td))
-        assert r["runs"] == 6, f"Expected 6 runs, got {r['runs']}"
+        assert r["runs"] == 7, f"Expected 7 runs, got {r['runs']}"
 
-        # Test cases explain the expected values:
-        # r1: status=done, all attempt=1 -> first_attempt_pass YES
-        # r2: status=skipped -> first_attempt_pass NO
-        # r3: status=done, all attempt=1, nested -> first_attempt_pass YES
-        # r4: status=done, attempt=2 -> first_attempt_pass NO (wrong attempt)
-        # r5: status=done, all attempt=1, malformed timestamp -> first_attempt_pass YES
-        # r6: status=running, all attempt=1 -> first_attempt_pass NO (wrong status)
-        # With r6, the status condition is independently tested: it excludes r6 even though all phases are attempt=1
-        assert r["rates"]["first_attempt_pass"] == 0.5, f"first_attempt_pass: expected 0.5 (r1, r3, r5), got {r['rates']['first_attempt_pass']}"
-        assert r["rates"]["skipped"] == round(1/6, 3), f"skipped: expected {round(1/6, 3)}, got {r['rates']['skipped']}"
-        assert r["rates"]["escalated"] == round(1/6, 3), f"escalated: expected {round(1/6, 3)}, got {r['rates']['escalated']}"
-        assert r["rates"]["coverage_none"] == 0.5, f"coverage_none: expected 0.5 (r2, r4, r5), got {r['rates']['coverage_none']}"
-        assert r["rates"]["research"] == round(1/6, 3), f"research: expected {round(1/6, 3)}, got {r['rates']['research']}"
-        assert r["rates"]["user_verification"] == round(1/6, 3), f"user_verification: expected {round(1/6, 3)}, got {r['rates']['user_verification']}"
+        # first_attempt_pass = done AND all phases attempt 1: r1, r3, r5, epic1
+        # (r2 skipped; r4 attempt 2; r6 status running despite attempt 1)
+        assert r["rates"]["first_attempt_pass"] == round(4/7, 3), r["rates"]
+        assert r["rates"]["skipped"] == round(1/7, 3), r["rates"]
+        assert r["rates"]["escalated"] == round(1/7, 3), r["rates"]
+        assert r["rates"]["coverage_none"] == round(3/7, 3), r["rates"]  # r2, r4, r5
+        assert r["rates"]["research"] == round(1/7, 3), r["rates"]
+        assert r["rates"]["user_verification"] == round(1/7, 3), r["rates"]
 
-        # Tokens breakdown:
-        # r1: 1000 (attempt 1)
-        # r2 research: 200000 (attempt 1)
-        # r2 implement: 3000 (attempt 2, counts as retry)
-        # r3: 500 (attempt 1)
-        # r4: 1000 (attempt 2, counts as retry)
-        # r5: 100 (attempt 1)
-        # r6: null -> 0 (tests null handling)
-        assert r["tokens"]["retry_spend"] == 4000, f"retry_spend: expected 4000 (r2_impl:3000 + r4:1000), got {r['tokens']['retry_spend']}"
-        assert r["tokens"]["first_attempt_spend"] == 201600, f"first_attempt_spend: expected 201600 (r1:1000 + r2_research:200000 + r3:500 + r5:100), got {r['tokens']['first_attempt_spend']}"
-        assert r["tokens"]["by_workflow"]["task"]["runs"] == 6, f"by_workflow task runs: expected 6, got {r['tokens']['by_workflow']['task']['runs']}"
-        assert r["tokens"]["by_status"]["done"]["avg_tokens"] == 650, f"by_status done avg_tokens: expected 650 ((1000+500+1000+100)/4), got {r['tokens']['by_status']['done']['avg_tokens']}"
-        assert "running" in r["tokens"]["by_status"], "by_status should include 'running' (r6)"
-        assert r["tokens"]["by_status"]["running"]["avg_tokens"] == 0, f"by_status running avg: expected 0 (r6 null->0), got {r['tokens']['by_status']['running']['avg_tokens']}"
+        # retry = attempt>1: r2 implement 3000 + r4 1000; the rest is first-attempt
+        assert r["tokens"]["retry_spend"] == 4000, r["tokens"]["retry_spend"]
+        assert r["tokens"]["first_attempt_spend"] == 202300, r["tokens"]["first_attempt_spend"]
+        assert r["tokens"]["total"] == 206300, r["tokens"]["total"]  # r6 null -> 0
+
+        # subtask r3 (workflow "task", nested) counts under "epic" tokens, not runs
+        assert r["tokens"]["by_workflow"]["task"] == {
+            "runs": 5, "tokens": 205100, "avg_tokens": 41020}, r["tokens"]["by_workflow"]
+        assert r["tokens"]["by_workflow"]["epic"] == {
+            "runs": 1, "tokens": 1200, "avg_tokens": 1200}, r["tokens"]["by_workflow"]
+        assert r["tokens"]["by_status"]["done"]["avg_tokens"] == 660, r["tokens"]["by_status"]
+        assert r["tokens"]["by_status"]["running"]["avg_tokens"] == 0, r["tokens"]["by_status"]
+        # escalated-cost bucket (spec 10: completed vs skipped/escalated): only r2
+        assert r["tokens"]["escalated"] == {
+            "runs": 1, "tokens": 203000, "avg_tokens": 203000}, r["tokens"]["escalated"]
+
         assert r["budget_violations"] == [
-            {"run": "r2", "phase": "research", "attempt": 1, "tokens": 200000}], f"budget_violations mismatch: {r['budget_violations']}"
+            {"run": "r2", "phase": "research", "attempt": 1, "tokens": 200000}], r["budget_violations"]
 
-        # Wall clock coverage: avg_run_s = (300 + 1200 + 300 + 300 + 600) / 5 = 540
-        # (r5 excluded due to malformed start timestamp)
-        assert r["wall_clock"]["avg_run_s"] == 540, f"avg_run_s: expected 540, got {r['wall_clock']['avg_run_s']}"
+        # avg_run_s sums phase durations: r1 300, r2 1200 (gap excluded), r3 300,
+        # r4 300, r6 600, epic1 120; r5 has no valid duration -> excluded
+        assert r["wall_clock"]["avg_run_s"] == 470, r["wall_clock"]
+        # per-phase count includes r5's None-duration record; its wall_s does not
+        assert r["wall_clock"]["per_phase_avg_s"]["implement"] == 350, r["wall_clock"]  # 2100/6
+        assert r["wall_clock"]["per_phase_avg_s"]["research"] == 600, r["wall_clock"]
+        assert r["wall_clock"]["per_phase_avg_s"]["decompose"] == 120, r["wall_clock"]
 
-        # Per phase wall_s: count includes r5 even though secs() returned None, but wall_s does not
-        # implement: (300 + 600 + 300 + 300 + 0 + 600) / 6 = 2100 / 6 = 350
-        # research: 600 / 1 = 600
-        assert r["wall_clock"]["per_phase_avg_s"]["implement"] == 350, f"implement wall_s avg: expected 350 (2100/6), got {r['wall_clock']['per_phase_avg_s']['implement']}"
-        assert r["wall_clock"]["per_phase_avg_s"]["research"] == 600, f"research wall_s avg: expected 600 (600/1), got {r['wall_clock']['per_phase_avg_s']['research']}"
+        assert r["kb"]["avg_docs_per_run"] == round(3/7, 1), r["kb"]
+        assert r["kb"]["avg_bytes_per_run"] == round(1500/7), r["kb"]
 
-        assert r["kb"]["avg_docs_per_run"] == 0.5, f"avg_docs_per_run: expected 0.5 ((1+0+2+0+0+0)/6), got {r['kb']['avg_docs_per_run']}"
-        assert r["kb"]["avg_bytes_per_run"] == 250, f"avg_bytes_per_run: expected 250 ((1000+0+500+0+0+0)/6), got {r['kb']['avg_bytes_per_run']}"
-
-        # Verify nested manifest was found (tests recursive walk, required behavior from brief)
-        ids = [m.get("id") for m in find_manifests(td)]
-        assert "r3" in ids, "Nested manifest r3 not found in recursive walk"
-
-        # Verify first_attempt_pass status condition is independently enforced (not deleted from the lambda)
-        # r6 has all phases at attempt=1 but status != "done", so it must be excluded
-        # If the status check were deleted, first_attempt_pass would be 4/6 = 0.667, not 0.5
-        # This assertion proves the status condition is actually used in report()'s logic
-        assert r["rates"]["first_attempt_pass"] == 0.5, "Status condition must be independently verified: r6 (status=running, all attempt=1) must not count"
-
-        # Verify null agent_tokens is handled gracefully (wf_manifest.py writes None at phase-start)
-        # The fact that report() runs without exception proves null handling works
-        # r6's contribution of None -> 0 is included in token totals
-        assert r["tokens"]["total"] == 205600, f"total tokens with null r6: expected 205600, got {r['tokens']['total']}"
+        # recursive walk found the nested manifest and tagged it
+        found = {m["id"]: m.get("_subtask") for m in find_manifests(td)}
+        assert found["r3"] is True and found["epic1"] is False, found
 
         assert report([]) == {"runs": 0}, "Empty manifests should return {\"runs\": 0}"
     print("wf_metrics selftest OK")

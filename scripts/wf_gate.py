@@ -60,6 +60,7 @@ def gate(staged_dir, kb_dir, repo_root="."):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 shutil.copyfile(fp, target)
                 written.append(rel)
+                existing[rel] = meta  # later staged docs must gate against this one too
     return {"written": written, "rejected": rejected}
 
 
@@ -84,6 +85,9 @@ def selftest():
         write(staged, "guidance/clash.md", "existing", "unrelated, words")
         write(staged, "guidance/overlap.md", "overlappy", "red, green, blue, cyan")
         write(staged, "traps/existing.md", "existing", "red, green, blue, dark")
+        # two NEW staged docs overlapping each other (not the KB): second must be rejected
+        write(staged, "guidance/pair1.md", "pair1", "aaa, bbb, ccc")
+        write(staged, "guidance/pair2.md", "pair2", "aaa, bbb, ddd")
         with open(os.path.join(staged, "guidance", "bad.md"), "w", encoding="utf-8") as f:
             f.write("---\nname: bad\ndescription: d\n---\nno triggers or refs\n")
         # non-UTF-8 bytes in an existing KB doc must not abort load_kb (errors="replace")
@@ -98,6 +102,8 @@ def selftest():
         assert any("name collision" in p for p in rej["guidance/clash.md"])
         assert any("overlap" in p for p in rej["guidance/overlap.md"])
         assert any("missing triggers" in p for p in rej["guidance/bad.md"])
+        assert "guidance/pair1.md" in r["written"]
+        assert any("overlap" in p for p in rej["guidance/pair2.md"])
         assert os.path.isfile(os.path.join(kb, "guidance", "fresh.md"))
         with open(os.path.join(kb, "traps", "existing.md"), encoding="utf-8") as f:
             assert "dark" in f.read()  # update actually landed
