@@ -121,7 +121,22 @@ def selftest():
         with open(os.path.join(td, "CLAUDE.md"), "w", encoding="utf-8") as f:
             f.write("resident\n")
 
-        r = scan(kb, repo_root=td, residents=[os.path.join(td, "CLAUDE.md")])
+        # Edge cases for complete branch coverage
+        # no frontmatter
+        with open(os.path.join(kb, "traps", "nofm.md"), "w", encoding="utf-8") as f:
+            f.write("Just body, no frontmatter\n")
+        # missing refs
+        doc("guidance/norefs.md", "norefs", ["norefs_kw"], [])
+        # symbol not in file
+        doc("guidance/badsym.md", "badsym", ["badsym_kw"], ["src/x.py#missing_symbol"])
+        # missing triggers (empty keywords and no paths)
+        with open(os.path.join(kb, "traps", "notrig.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: notrig\ndescription: d\ntriggers:\nrefs: [\"src/x.py\"]\n---\nBody.\n")
+        # large resident file
+        with open(os.path.join(td, "LARGE.md"), "w", encoding="utf-8") as f:
+            f.write("x" * 11000)
+
+        r = scan(kb, repo_root=td, residents=[os.path.join(td, "CLAUDE.md"), os.path.join(td, "LARGE.md")])
         assert "traps/good.md" not in r["problems"]
         assert any("stale ref" in p for p in r["problems"]["traps/stale.md"])
         assert any("invalid folder" in p for p in r["problems"]["misc/lost.md"])
@@ -130,6 +145,12 @@ def selftest():
         assert r["dedup_candidates"] == [
             {"a": "guidance/dup1.md", "b": "guidance/dup2.md", "overlap": 0.5}]
         assert r["resident"][0]["oversize"] is False
+        # Edge case assertions
+        assert any("no frontmatter" in p for p in r["problems"]["traps/nofm.md"])
+        assert any("missing refs" in p for p in r["problems"]["guidance/norefs.md"])
+        assert any("stale ref" in p for p in r["problems"]["guidance/badsym.md"])
+        assert any("missing triggers" in p for p in r["problems"]["traps/notrig.md"])
+        assert r["resident"][1]["oversize"] is True
     print("kb_check selftest OK")
 
 
