@@ -1,0 +1,80 @@
+---
+description: Run one spec through the full task pipeline (plan → implement → review → verify → writeback)
+argument-hint: <spec-file> [--user-verify]
+---
+
+# /wf:task
+
+Arguments: `$ARGUMENTS` — a spec file path, plus optional `--user-verify`.
+You are the orchestrator. You coordinate; subagents do the work.
+
+Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `SKILLS` = `${CLAUDE_PLUGIN_ROOT}/skills`, `MF` = `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_manifest.py"`.
+
+## Orchestrator discipline (binding)
+
+- Never read code, KB doc bodies, or diffs in this session. Pass file *paths* to subagents, never content.
+- Every heavy phase (research, plan, implement, review, tool-verify, writeback) runs in a **fresh subagent** (Task tool).
+- Accept at most ~300 tokens back from any subagent; the artifact files carry the detail.
+- Update the manifest via `MF` at **every** phase transition, and record each subagent's token usage from the Task tool result with `phase-end --agent-tokens`.
+
+## Setup
+
+1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}. Project values win.
+2. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<short-slug>` (today's date, slug from the spec subject). Create it; copy the spec file to `$RUN/spec.md`.
+3. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
+
+## Phase 0 — Retrieve (script, no subagent)
+
+`python "$SCRIPTS/kb_retrieve.py" --kb-dir .claude/kb --task-file "$RUN/spec.md"`
+Then `MF set-kb --run-dir "$RUN" --docs <doc paths…> --coverage <coverage> --bytes <sum of doc bytes>`.
+
+## Phase 1 — Research (conditional)
+
+Run only when coverage is `none` and the task is non-trivial, or the spec flags novel work. Otherwise skip silently.
+`MF phase-start --phase research`; dispatch a subagent:
+
+> Read and follow `$SKILLS/research-phase.md`. Spec: `$RUN/spec.md`. Run dir: `$RUN`. KB docs: <paths>. Research tools: <config `phase_tools.research`>.
+
+`MF phase-end --phase research --status pass --agent-tokens <n> --artifact research.md`. `BLOCKED` → escalate (see loop gate).
+
+## Phase 2 — Plan
+
+`MF phase-start --phase plan`; dispatch:
+
+> Read and follow `$SKILLS/plan-phase.md`. Spec: `$RUN/spec.md`. Run dir: `$RUN`. KB docs: <paths>. Research: `$RUN/research.md` if present. Plan topics: <config `plan_topics`>.
+
+The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
+
+**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir .claude/kb --task-file "$RUN/spec.md" --paths <plan file list>` — this is what fires path-keyed triggers (traps etc.); phase 0 had no paths. Append new docs: `MF set-kb --run-dir "$RUN" --append --docs <new paths> --bytes <new bytes>`. The **full** doc list goes to Implement and Review.
+
+## Phases 3–6 — the loop (attempt A = 1 … loop_limit)
+
+The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun inside it.
+
+**3 Implement** — `MF phase-start --phase implement --attempt A`; dispatch:
+> Read and follow `$SKILLS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <paths>. Attempt: A. Prior findings (A > 1): `$RUN/review.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
+`MF phase-end` with the returned status and tokens.
+
+**4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
+> Read and follow `$SKILLS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <paths>. Write `$RUN/review.md`.
+`MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review.md`.
+
+**5 Verify** —
+- With `--user-verify`: skip all automation. `MF set-status --run-dir "$RUN" --status waiting_user --question "<what the user should check>" --context "<run-id>"`. Tell the user what to test and to answer via `/wf:resume <run-id>`. **Stop here.** The user's answer is the verdict.
+- Otherwise: `MF phase-start --phase verify --attempt A`. Run each `verify_commands` entry via Bash as `<cmd> > "$RUN/verify.log" 2>&1`; the exit codes decide pass/fail — do not read the log. If `phase_tools.verify` is non-empty, dispatch a subagent with `$SKILLS/verify-phase.md` (it writes `$RUN/verify.md`) instead of running commands yourself. `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto`.
+
+**6 Loop gate (you, the orchestrator)** —
+- Review `PASS` **and** verify pass → Phase 7.
+- Any phase returned `PLAN-DEFECT` or `BLOCKED` → **escalate**: `MF add-escalation --run-dir "$RUN" --phase <p> --reason "<…>"`, then `MF set-status --status waiting_user --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
+- Otherwise (review `FAIL` or verify fail) and A < loop_limit → back to 3 with A+1; findings travel only as file paths.
+- A == loop_limit → `MF set-status --run-dir "$RUN" --status skipped`; report what kept failing and that state is saved for `/wf:resume <run-id>`; **stop**.
+
+## Phase 7 — Writeback
+
+`MF phase-start --phase writeback`; dispatch:
+> Read and follow `$SKILLS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `.claude/kb`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`.
+`MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
+
+## Report
+
+Outcome, run dir, attempts used, KB docs written/rejected, and a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3).
