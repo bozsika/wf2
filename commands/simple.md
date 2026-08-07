@@ -1,0 +1,24 @@
+---
+description: Small task inline — no plan phase, no subagents
+argument-hint: <spec-file | free text> [--user-verify]
+---
+
+# /wf:simple
+
+For work small enough to need no plan. Everything runs in this session — reading
+KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
+
+1. **Setup**: config defaults as `/wf:task`. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<slug>`.
+   If the argument is a file, copy it to `$RUN/spec.md`; otherwise write the free
+   text there. `MF create --run-dir "$RUN" --id <run-id> --workflow simple --spec spec.md` (add `--user-verify` if flagged).
+2. **Retrieve** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir .claude/kb --task-file "$RUN/spec.md" --paths <files, if the task names any>`; record with `MF set-kb …`. Read the matched docs; respect traps.
+3. **Do**: `MF phase-start --phase do`. Make the change. Minimalism rules bind:
+   only what the task requires; reuse existing helpers; stdlib before dependencies;
+   smallest working diff; nothing speculative. Add or adjust a test when behaviour
+   changed. `MF phase-end --phase do --status pass`.
+4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
+   Otherwise `MF phase-start --phase verify`, run `verify_commands` (log to `$RUN/verify.log`), exit codes decide. Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
+5. **Writeback** — only if the run surfaced knowledge the code cannot express
+   (most simple runs do not): follow `${CLAUDE_PLUGIN_ROOT}/skills/writeback-phase.md`
+   yourself — draft to `$RUN/writeback/`, run `wf_gate.py`.
+6. `MF set-status --status done`. One-paragraph report.

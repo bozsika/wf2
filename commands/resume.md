@@ -1,0 +1,45 @@
+---
+description: Resume a run from its manifest (crash, waiting_user, or skipped)
+argument-hint: <run-id>
+---
+
+# /wf:resume
+
+**First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` (and
+`${CLAUDE_PLUGIN_ROOT}/commands/epic.md` for epic runs) — they define the
+pipeline you are resuming, the `SCRIPTS`/`SKILLS`/`MF` shorthand, and the
+**Orchestrator discipline (binding)**, which applies here too — except for
+`simple` runs, which stay inline.
+
+`RUN` = `.claude/wf/runs/$ARGUMENTS`. Read state: `MF read --run-dir "$RUN"`.
+
+Pipeline order (workflow `task`, and each epic subtask):
+retrieve → research (conditional) → plan (+ retrieval rerun) →
+[implement → review → verify → loop gate] × loop_limit → writeback.
+Phase prompts are in `$SKILLS/*.md`, dispatched exactly as `/wf:task` describes;
+epic phases (`decompose`, subtask dispatch, `integrate-verify`, writeback) exactly
+as `/wf:epic` describes.
+
+Branch on `status`:
+
+- **running** (crash): find the last phase record. If its `status` is `"running"`,
+  re-run that phase with the same attempt number; otherwise continue with the next
+  phase in pipeline order. Epic: also read `subtasks`; resume every unfinished
+  subtask the same way, then continue the epic sequence.
+- **waiting_user**: show `waiting.question` and ask the user now.
+  - If the wait is an **escalation** (matching entry in `escalations`): save the
+    answer to `$RUN/escalation-answer.md`, `MF set-status --status running`, and
+    re-run the phase that escalated with that file as an extra input.
+  - Verification wait, answer = pass: record verify if absent (`MF phase-start
+    --phase verify --attempt <A>` then `MF phase-end --phase verify --attempt <A>
+    --status pass`), `MF set-verification --source user`, `MF set-status --status
+    running`, continue with writeback. Epic: this is the epic verdict — continue
+    at epic writeback.
+  - Verification wait, answer = fail: save the user's notes to `$RUN/verify.log`;
+    if attempts remain, continue the loop at implement (next attempt); else
+    `MF set-status --status skipped` and report.
+- **skipped**: summarize the recorded failures from the manifest, ask whether to
+  retry. On yes: `MF set-status --status running` and continue the loop at
+  implement — attempt numbers keep counting up (history appends; treat the fresh
+  `loop_limit` as the new budget).
+- **done**: say so; nothing to resume.
