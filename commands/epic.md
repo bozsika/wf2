@@ -1,0 +1,53 @@
+---
+description: Decompose an epic spec into subtasks and run each through the task pipeline
+argument-hint: <spec-file> [--user-verify]
+---
+
+# /wf:epic
+
+Arguments: `$ARGUMENTS` — epic spec file, plus optional `--user-verify`.
+
+**First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` — subtasks run that pipeline, and its shorthand (`SCRIPTS`/`SKILLS`/`MF`) and **Orchestrator discipline (binding)** apply here verbatim: never read code, KB doc bodies, or diffs; fresh subagent per heavy phase; ~300-token returns; manifest write on every transition; record agent tokens from Task tool results.
+
+## Setup
+
+As `/wf:task` setup, but `--workflow epic`. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<slug>`. Run phase 0 retrieval on the epic spec and record with `set-kb`.
+
+## 1 — Decompose
+
+`MF phase-start --phase decompose`; dispatch a subagent:
+
+> Read and follow `$SKILLS/decompose-phase.md`. Epic spec: `$RUN/spec.md`. Run dir: `$RUN`. KB docs: <paths>.
+
+It writes `$RUN/subtasks/<n>/spec.md` and `$RUN/graph.json`. Then:
+`MF init-subtasks --run-dir "$RUN" --graph "$RUN/graph.json"` and `MF phase-end --phase decompose --status pass --agent-tokens <n> --artifact graph.json`.
+
+## 2 — Dispatch subtasks
+
+Repeat until no subtask is `pending`:
+
+- **Ready** = pending subtasks whose `deps` are all `done`.
+- Each ready subtask `n` runs the `/wf:task` pipeline (phases 0–7 as defined there) with run dir `$RUN/subtasks/<n>` and its own manifest (`MF create --run-dir "$RUN/subtasks/<n>" --id <epic-id>-s<n> --workflow task --spec spec.md --loop-limit <loop_limit>`), with two epic overrides:
+  - **Verify**: with epic `--user-verify`, subtasks never wait individually — skip the subtask verify phase entirely; the review verdict alone gates the loop. The single user verification happens once, at epic end.
+  - **Writeback**: skipped per subtask; one epic-level writeback runs at the end.
+- **Parallelism**: dispatch the current phase-subagents of all ready subtasks **in a single message** (parallel Task tool calls). Phase order within one subtask stays strict.
+- On subtask completion: `MF set-subtask --run-dir "$RUN" --n <n> --status done`.
+- A subtask that ends `skipped` (loop exhaustion) or escalates (`PLAN-DEFECT`/`BLOCKED`): `set-subtask … --status skipped`, `MF add-escalation --run-dir "$RUN" --phase "subtask-<n>" --reason "<…>"` for escalations, then mark every transitive dependent `skipped` too. **The rest of the graph continues.**
+
+## 3 — Integrate-verify
+
+`MF phase-start --phase integrate-verify`; dispatch a subagent:
+
+> Read and follow `$SKILLS/verify-phase.md`. Scope: cross-subtask integration. Epic spec: `$RUN/spec.md`; subtask specs: `$RUN/subtasks/*/spec.md`. Verify commands: <config `verify_commands`>; tools: <config `phase_tools.verify`>. Output: `$RUN/integrate.md`.
+
+`MF phase-end` with its verdict. On `FAIL` → escalate (add-escalation + `set-status waiting_user`, tell the user, stop) — there is no epic-level retry loop.
+
+With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$RUN" --status waiting_user --question "<what to check across the epic>"`, tell the user to answer via `/wf:resume <epic-id>`, **stop**. The user's answer is the verdict **for the epic**, not per subtask.
+
+## 4 — Writeback
+
+As `/wf:task` phase 7, once, over the whole epic — the writeback subagent reads all subtask artifacts. Then `MF set-status --status done`.
+
+## Report
+
+Per-subtask status table (n, title, status, attempts), skipped chains with the reason at the root, KB docs written/rejected, and a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3).
