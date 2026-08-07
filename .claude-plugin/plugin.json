@@ -1,0 +1,5 @@
+{
+  "name": "wf",
+  "description": "AI SDLC workflow system: KB-backed task/epic/simple pipelines with scripted retrieval, writeback gates, and run metrics",
+  "version": "0.1.0"
+}
