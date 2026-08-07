@@ -1,0 +1,19 @@
+# Decompose phase — subagent instructions (epic)
+
+Split one epic spec into independently implementable, independently verifiable
+subtasks, and determine their order and the effects they have on each other.
+
+Inputs: epic spec path, epic run dir, KB doc paths.
+
+1. Read the epic spec and KB docs; read code as needed to draw real boundaries.
+2. For each subtask write `<run-dir>/subtasks/<n>/spec.md` — the issue, the
+   expected behaviour, the success criteria. No how; a spec is not a plan.
+3. Encode ordering and effects as `deps`: a subtask lists the numbers of subtasks
+   it depends on. Where a later subtask consumes an earlier one's output, name the
+   shared files/interfaces in the later subtask's spec so its planner knows.
+4. Prefer few, coarse subtasks over many thin ones; every subtask must be
+   verifiable on its own.
+5. Write `<run-dir>/graph.json`:
+   {"subtasks": [{"n": 1, "title": "…", "spec": "subtasks/1/spec.md", "deps": []}]}
+
+Return (≤300 tokens): subtask count + one line per subtask: n, title, deps.
