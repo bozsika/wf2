@@ -161,21 +161,35 @@ def selftest():
                  "started": "malformed-timestamp", "ended": "2026-08-07T13:05:00+00:00"}],
             "escalations": [], "verification_source": "auto"})
 
+        # Test first_attempt_pass status condition independently and null agent_tokens gracefully handled
+        # status=running (not "done") with all phases at attempt=1 and agent_tokens=null
+        # This fixture independently exercises the status check; if deleted, first_attempt_pass would be 4/6 instead of 3/6
+        write_manifest("r6", {
+            "id": "r6", "workflow": "task", "status": "running",
+            "kb": {"docs": [], "coverage": None, "bytes": 0},
+            "phases": [
+                {"phase": "implement", "attempt": 1, "status": "pass",
+                 "agent_tokens": None,
+                 "started": "2026-08-07T14:00:00+00:00", "ended": "2026-08-07T14:10:00+00:00"}],
+            "escalations": [], "verification_source": "auto"})
+
         r = report(find_manifests(td))
-        assert r["runs"] == 5, f"Expected 5 runs, got {r['runs']}"
+        assert r["runs"] == 6, f"Expected 6 runs, got {r['runs']}"
 
         # Test cases explain the expected values:
         # r1: status=done, all attempt=1 -> first_attempt_pass YES
         # r2: status=skipped -> first_attempt_pass NO
         # r3: status=done, all attempt=1, nested -> first_attempt_pass YES
-        # r4: status=done, attempt=2 -> first_attempt_pass NO (independent failure: wrong attempt)
-        # r5: status=done, all attempt=1, malformed timestamp -> first_attempt_pass YES (timestamp doesn't affect condition)
-        assert r["rates"]["first_attempt_pass"] == 0.6, f"first_attempt_pass: expected 0.6 (r1, r3, r5), got {r['rates']['first_attempt_pass']}"
-        assert r["rates"]["skipped"] == 0.2, f"skipped: expected 0.2 (only r2), got {r['rates']['skipped']}"
-        assert r["rates"]["escalated"] == 0.2, f"escalated: expected 0.2 (only r2), got {r['rates']['escalated']}"
-        assert r["rates"]["coverage_none"] == 0.6, f"coverage_none: expected 0.6 (r2, r4, r5), got {r['rates']['coverage_none']}"
-        assert r["rates"]["research"] == 0.2, f"research: expected 0.2 (only r2), got {r['rates']['research']}"
-        assert r["rates"]["user_verification"] == 0.2, f"user_verification: expected 0.2 (only r2), got {r['rates']['user_verification']}"
+        # r4: status=done, attempt=2 -> first_attempt_pass NO (wrong attempt)
+        # r5: status=done, all attempt=1, malformed timestamp -> first_attempt_pass YES
+        # r6: status=running, all attempt=1 -> first_attempt_pass NO (wrong status)
+        # With r6, the status condition is independently tested: it excludes r6 even though all phases are attempt=1
+        assert r["rates"]["first_attempt_pass"] == 0.5, f"first_attempt_pass: expected 0.5 (r1, r3, r5), got {r['rates']['first_attempt_pass']}"
+        assert r["rates"]["skipped"] == round(1/6, 3), f"skipped: expected {round(1/6, 3)}, got {r['rates']['skipped']}"
+        assert r["rates"]["escalated"] == round(1/6, 3), f"escalated: expected {round(1/6, 3)}, got {r['rates']['escalated']}"
+        assert r["rates"]["coverage_none"] == 0.5, f"coverage_none: expected 0.5 (r2, r4, r5), got {r['rates']['coverage_none']}"
+        assert r["rates"]["research"] == round(1/6, 3), f"research: expected {round(1/6, 3)}, got {r['rates']['research']}"
+        assert r["rates"]["user_verification"] == round(1/6, 3), f"user_verification: expected {round(1/6, 3)}, got {r['rates']['user_verification']}"
 
         # Tokens breakdown:
         # r1: 1000 (attempt 1)
@@ -184,33 +198,43 @@ def selftest():
         # r3: 500 (attempt 1)
         # r4: 1000 (attempt 2, counts as retry)
         # r5: 100 (attempt 1)
+        # r6: null -> 0 (tests null handling)
         assert r["tokens"]["retry_spend"] == 4000, f"retry_spend: expected 4000 (r2_impl:3000 + r4:1000), got {r['tokens']['retry_spend']}"
         assert r["tokens"]["first_attempt_spend"] == 201600, f"first_attempt_spend: expected 201600 (r1:1000 + r2_research:200000 + r3:500 + r5:100), got {r['tokens']['first_attempt_spend']}"
-        assert r["tokens"]["by_workflow"]["task"]["runs"] == 5, f"by_workflow task runs: expected 5, got {r['tokens']['by_workflow']['task']['runs']}"
+        assert r["tokens"]["by_workflow"]["task"]["runs"] == 6, f"by_workflow task runs: expected 6, got {r['tokens']['by_workflow']['task']['runs']}"
         assert r["tokens"]["by_status"]["done"]["avg_tokens"] == 650, f"by_status done avg_tokens: expected 650 ((1000+500+1000+100)/4), got {r['tokens']['by_status']['done']['avg_tokens']}"
+        assert "running" in r["tokens"]["by_status"], "by_status should include 'running' (r6)"
+        assert r["tokens"]["by_status"]["running"]["avg_tokens"] == 0, f"by_status running avg: expected 0 (r6 null->0), got {r['tokens']['by_status']['running']['avg_tokens']}"
         assert r["budget_violations"] == [
             {"run": "r2", "phase": "research", "attempt": 1, "tokens": 200000}], f"budget_violations mismatch: {r['budget_violations']}"
-        # Wall clock per phase: count includes malformed timestamps, but wall_s does not
-        # r1_impl=300s, r2_research=600s, r2_impl=600s, r3_impl=300s, r4_impl=300s, r5_impl=None (malformed start)
-        # implement: wall_s=1500, count=5, avg=300 (r5 has malformed start so secs returns None)
-        # research: wall_s=600, count=1, avg=600
-        assert r["wall_clock"]["per_phase_avg_s"]["implement"] == 300, f"implement wall_s avg: expected 300 (1500/5), got {r['wall_clock']['per_phase_avg_s']['implement']}"
-        assert r["wall_clock"]["per_phase_avg_s"]["research"] == 600, f"research wall_s avg: expected 600 (600/1), got {r['wall_clock']['per_phase_avg_s']['research']}"
-        assert r["kb"]["avg_docs_per_run"] == 0.6, f"avg_docs_per_run: expected 0.6 ((1+0+2+0+0)/5), got {r['kb']['avg_docs_per_run']}"
-        assert r["kb"]["avg_bytes_per_run"] == 300, f"avg_bytes_per_run: expected 300 ((1000+0+500+0+0)/5), got {r['kb']['avg_bytes_per_run']}"
 
-        # Verify nested manifest was found (tests recursive walk)
+        # Wall clock coverage: avg_run_s = (300 + 1200 + 300 + 300 + 600) / 5 = 540
+        # (r5 excluded due to malformed start timestamp)
+        assert r["wall_clock"]["avg_run_s"] == 540, f"avg_run_s: expected 540, got {r['wall_clock']['avg_run_s']}"
+
+        # Per phase wall_s: count includes r5 even though secs() returned None, but wall_s does not
+        # implement: (300 + 600 + 300 + 300 + 0 + 600) / 6 = 2100 / 6 = 350
+        # research: 600 / 1 = 600
+        assert r["wall_clock"]["per_phase_avg_s"]["implement"] == 350, f"implement wall_s avg: expected 350 (2100/6), got {r['wall_clock']['per_phase_avg_s']['implement']}"
+        assert r["wall_clock"]["per_phase_avg_s"]["research"] == 600, f"research wall_s avg: expected 600 (600/1), got {r['wall_clock']['per_phase_avg_s']['research']}"
+
+        assert r["kb"]["avg_docs_per_run"] == 0.5, f"avg_docs_per_run: expected 0.5 ((1+0+2+0+0+0)/6), got {r['kb']['avg_docs_per_run']}"
+        assert r["kb"]["avg_bytes_per_run"] == 250, f"avg_bytes_per_run: expected 250 ((1000+0+500+0+0+0)/6), got {r['kb']['avg_bytes_per_run']}"
+
+        # Verify nested manifest was found (tests recursive walk, required behavior from brief)
         ids = [m.get("id") for m in find_manifests(td)]
         assert "r3" in ids, "Nested manifest r3 not found in recursive walk"
 
-        # Verify first_attempt_pass fails when attempt > 1 even if status == done
-        # r4 demonstrates this: status=done but attempt=2, so it's excluded from first_attempt_pass
-        manifests_found = find_manifests(td)
-        r4_manifests = [m for m in manifests_found if m.get("id") == "r4"]
-        assert len(r4_manifests) > 0, "r4 should be in manifests"
-        r4_manifest = r4_manifests[0]
-        assert r4_manifest.get("status") == "done", "r4 status should be done"
-        assert any(p.get("attempt", 1) > 1 for p in r4_manifest.get("phases", [])), "r4 should have attempt > 1"
+        # Verify first_attempt_pass status condition is independently enforced (not deleted from the lambda)
+        # r6 has all phases at attempt=1 but status != "done", so it must be excluded
+        # If the status check were deleted, first_attempt_pass would be 4/6 = 0.667, not 0.5
+        # This assertion proves the status condition is actually used in report()'s logic
+        assert r["rates"]["first_attempt_pass"] == 0.5, "Status condition must be independently verified: r6 (status=running, all attempt=1) must not count"
+
+        # Verify null agent_tokens is handled gracefully (wf_manifest.py writes None at phase-start)
+        # The fact that report() runs without exception proves null handling works
+        # r6's contribution of None -> 0 is included in token totals
+        assert r["tokens"]["total"] == 205600, f"total tokens with null r6: expected 205600, got {r['tokens']['total']}"
 
         assert report([]) == {"runs": 0}, "Empty manifests should return {\"runs\": 0}"
     print("wf_metrics selftest OK")
