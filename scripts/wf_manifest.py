@@ -2,6 +2,8 @@
 """Run manifest CRUD. All manifest writes go through this script: atomic replace,
 append-style phase records -- a crash never loses history. JSON on stdout for `read`."""
 import argparse
+import contextlib
+import io
 import json
 import os
 import sys
@@ -9,6 +11,11 @@ import tempfile
 from datetime import datetime, timezone
 
 MANIFEST = "manifest.json"
+
+
+def norm(p):
+    """Normalize backslashes to forward slashes in paths."""
+    return p.replace("\\", "/") if p else p
 
 
 def now():
@@ -30,7 +37,7 @@ def save(run_dir, m):
 def cmd_create(a):
     os.makedirs(a.run_dir, exist_ok=True)
     save(a.run_dir, {
-        "id": a.id, "workflow": a.workflow, "status": "running", "spec": a.spec,
+        "id": a.id, "workflow": a.workflow, "status": "running", "spec": norm(a.spec),
         "loop_limit": a.loop_limit, "flags": {"user_verify": a.user_verify},
         "kb": {"docs": [], "coverage": None, "bytes": 0},
         "phases": [], "waiting": None, "escalations": [], "verification_source": None,
@@ -55,17 +62,18 @@ def cmd_phase_end(a):
     if a.agent_tokens is not None:
         rec["agent_tokens"] = a.agent_tokens
     if a.artifact:
-        rec["artifact"] = a.artifact
+        rec["artifact"] = norm(a.artifact)
     save(a.run_dir, m)
 
 
 def cmd_set_kb(a):
     m = load(a.run_dir)
+    normalized_docs = [norm(d) for d in a.docs]
     if a.append:
-        m["kb"]["docs"] += [d for d in a.docs if d not in m["kb"]["docs"]]
+        m["kb"]["docs"] += [d for d in normalized_docs if d not in m["kb"]["docs"]]
         m["kb"]["bytes"] += a.bytes
     else:
-        m["kb"] = {"docs": a.docs, "coverage": None, "bytes": a.bytes}
+        m["kb"] = {"docs": normalized_docs, "coverage": None, "bytes": a.bytes}
     if a.coverage:
         m["kb"]["coverage"] = a.coverage
     save(a.run_dir, m)
@@ -97,7 +105,7 @@ def cmd_init_subtasks(a):
     m = load(a.run_dir)
     with open(a.graph, encoding="utf-8") as f:
         graph = json.load(f)
-    m["subtasks"] = [{"n": s["n"], "spec": s["spec"], "deps": s.get("deps", []),
+    m["subtasks"] = [{"n": s["n"], "spec": norm(s["spec"]), "deps": s.get("deps", []),
                       "status": "pending"} for s in graph["subtasks"]]
     save(a.run_dir, m)
 
@@ -154,6 +162,47 @@ def selftest():
         main(["init-subtasks", "--run-dir", run, "--graph", graph])
         main(["set-subtask", "--run-dir", run, "--n", "1", "--status", "done"])
         assert load(run)["subtasks"][0]["status"] == "done"
+
+        # Test read --field with dotted path
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            main(["read", "--run-dir", run, "--field", "kb.coverage"])
+        output = buf.getvalue().strip()
+        assert output == '"matched"', f"Expected '\"matched\"', got {output}"
+
+        # Test SystemExit: phase-end without phase-start
+        try:
+            main(["phase-end", "--run-dir", run, "--phase", "nonexistent", "--attempt", "1",
+                  "--status", "pass"])
+            assert False, "phase-end should raise SystemExit for missing phase-start"
+        except SystemExit as e:
+            assert "no phase-start" in str(e)
+
+        # Test SystemExit: set-subtask with unknown n
+        try:
+            main(["set-subtask", "--run-dir", run, "--n", "999", "--status", "done"])
+            assert False, "set-subtask should raise SystemExit for unknown n"
+        except SystemExit as e:
+            assert "no subtask" in str(e)
+
+        # Test path normalization
+        run2 = os.path.join(td, "r2")
+        main(["create", "--run-dir", run2, "--id", "r2", "--workflow", "task",
+              "--spec", "path\\to\\spec.md"])
+        m2 = load(run2)
+        assert m2["spec"] == "path/to/spec.md", f"Expected normalized path, got {m2['spec']}"
+
+        main(["phase-start", "--run-dir", run2, "--phase", "implement", "--attempt", "1"])
+        main(["phase-end", "--run-dir", run2, "--phase", "implement", "--attempt", "1",
+              "--status", "pass", "--artifact", "output\\result.txt"])
+        m2 = load(run2)
+        assert m2["phases"][0]["artifact"] == "output/result.txt", \
+            f"Expected normalized artifact path, got {m2['phases'][0]['artifact']}"
+
+        main(["set-kb", "--run-dir", run2, "--docs", "kb\\doc1.md", "kb\\doc2.md", "--bytes", "500"])
+        m2 = load(run2)
+        assert m2["kb"]["docs"] == ["kb/doc1.md", "kb/doc2.md"], \
+            f"Expected normalized docs, got {m2['kb']['docs']}"
     print("wf_manifest selftest OK")
 
 
