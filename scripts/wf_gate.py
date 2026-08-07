@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Writeback gate: validate staged KB docs, write passing ones into the KB.
+
+Mechanical only -- no model judgment. Python 3 stdlib only. JSON on stdout."""
+import argparse
+import json
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kb_retrieve import parse_frontmatter, norm
+from kb_check import check_doc, keywords, keyword_overlap, DEDUP_JACCARD
+
+
+def load_kb(kb_dir):
+    docs = {}
+    for root, _dirs, files in os.walk(kb_dir):
+        for name in files:
+            if not name.endswith(".md"):
+                continue
+            fp = os.path.join(root, name)
+            rel = norm(os.path.relpath(fp, kb_dir))
+            if "/" not in rel:
+                continue  # KB-root files (README.md) are not docs
+            with open(fp, encoding="utf-8") as f:
+                meta, _ = parse_frontmatter(f.read())
+            if meta:
+                docs[rel] = meta
+    return docs
+
+
+def gate(staged_dir, kb_dir, repo_root="."):
+    existing = load_kb(kb_dir) if os.path.isdir(kb_dir) else {}
+    written, rejected = [], []
+    for root, _dirs, files in os.walk(staged_dir):
+        for name in sorted(files):
+            if not name.endswith(".md"):
+                continue
+            fp = os.path.join(root, name)
+            rel = norm(os.path.relpath(fp, staged_dir))
+            problems, meta = check_doc(fp, staged_dir, repo_root)
+            if meta:
+                for erel, emeta in existing.items():
+                    if erel == rel:
+                        continue  # update of an existing doc: not compared with itself
+                    if meta.get("name") and meta.get("name") == emeta.get("name"):
+                        problems.append(
+                            "name collision with %s -- update that doc instead" % erel)
+                    ov = keyword_overlap(keywords(meta), keywords(emeta))
+                    if ov >= DEDUP_JACCARD:
+                        problems.append(
+                            "keyword overlap %.2f with %s -- merge instead" % (ov, erel))
+            if problems:
+                rejected.append({"path": rel, "reasons": problems})
+            else:
+                target = os.path.join(kb_dir, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(fp, target)
+                written.append(rel)
+    return {"written": written, "rejected": rejected}
+
+
+def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        kb = os.path.join(td, "kb")
+        staged = os.path.join(td, "staged")
+        for base in (kb, staged):
+            for d in ("traps", "guidance"):
+                os.makedirs(os.path.join(base, d))
+        with open(os.path.join(td, "a.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+
+        def write(base, rel, name, kws):
+            with open(os.path.join(base, rel), "w", encoding="utf-8") as f:
+                f.write('---\nname: %s\ndescription: d\ntriggers:\n  keywords: [%s]\n'
+                        'refs: ["a.py"]\n---\nBody.\n' % (name, kws))
+
+        write(kb, "traps/existing.md", "existing", "red, green, blue")
+        write(staged, "guidance/fresh.md", "fresh", "totally, different")
+        write(staged, "guidance/clash.md", "existing", "unrelated, words")
+        write(staged, "guidance/overlap.md", "overlappy", "red, green, blue, cyan")
+        write(staged, "traps/existing.md", "existing", "red, green, blue, dark")
+        with open(os.path.join(staged, "guidance", "bad.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: bad\ndescription: d\n---\nno triggers or refs\n")
+
+        r = gate(staged, kb, repo_root=td)
+        assert "guidance/fresh.md" in r["written"]
+        assert "traps/existing.md" in r["written"]  # update of existing path allowed
+        rej = {x["path"]: x["reasons"] for x in r["rejected"]}
+        assert any("name collision" in p for p in rej["guidance/clash.md"])
+        assert any("overlap" in p for p in rej["guidance/overlap.md"])
+        assert any("missing triggers" in p for p in rej["guidance/bad.md"])
+        assert os.path.isfile(os.path.join(kb, "guidance", "fresh.md"))
+        with open(os.path.join(kb, "traps", "existing.md"), encoding="utf-8") as f:
+            assert "dark" in f.read()  # update actually landed
+    print("wf_gate selftest OK")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--staged-dir", default=None)
+    ap.add_argument("--kb-dir", default=".claude/kb")
+    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args(argv)
+    if args.selftest:
+        selftest()
+        return
+    if not args.staged_dir or not os.path.isdir(args.staged_dir):
+        print(json.dumps({"written": [], "rejected": [], "note": "no staged dir"}))
+        return
+    print(json.dumps(gate(args.staged_dir, args.kb_dir, args.repo_root), indent=2))
+
+
+if __name__ == "__main__":
+    main()
