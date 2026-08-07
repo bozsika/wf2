@@ -20,6 +20,9 @@ Phase prompts are in `$SKILLS/*.md`, dispatched exactly as `/wf:task` describes;
 epic phases (`decompose`, subtask dispatch, `integrate-verify`, writeback) exactly
 as `/wf:epic` describes.
 
+Workflow `simple`: pipeline is `do → verify → writeback`, all inline; a failed
+verification wait means fix inline and re-verify, no attempt loop.
+
 Branch on `status`:
 
 - **running** (crash): find the last phase record. If its `status` is `"running"`,

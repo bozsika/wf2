@@ -25,7 +25,7 @@ def load_kb(kb_dir):
             rel = norm(os.path.relpath(fp, kb_dir))
             if "/" not in rel:
                 continue  # KB-root files (README.md) are not docs
-            with open(fp, encoding="utf-8") as f:
+            with open(fp, encoding="utf-8", errors="replace") as f:
                 meta, _ = parse_frontmatter(f.read())
             if meta:
                 docs[rel] = meta
@@ -86,8 +86,12 @@ def selftest():
         write(staged, "traps/existing.md", "existing", "red, green, blue, dark")
         with open(os.path.join(staged, "guidance", "bad.md"), "w", encoding="utf-8") as f:
             f.write("---\nname: bad\ndescription: d\n---\nno triggers or refs\n")
+        # non-UTF-8 bytes in an existing KB doc must not abort load_kb (errors="replace")
+        with open(os.path.join(kb, "traps", "badenc.md"), "wb") as f:
+            f.write(b"---\nname: badenc\ndescription: d\ntriggers:\n  keywords: [zzz]\n"
+                     b"refs: [\"a.py\"]\n---\nbad byte: \xff\xfe end\n")
 
-        r = gate(staged, kb, repo_root=td)
+        r = gate(staged, kb, repo_root=td)  # would raise UnicodeDecodeError pre-fix
         assert "guidance/fresh.md" in r["written"]
         assert "traps/existing.md" in r["written"]  # update of existing path allowed
         rej = {x["path"]: x["reasons"] for x in r["rejected"]}

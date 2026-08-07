@@ -7,7 +7,6 @@ import argparse
 import json
 import os
 import re
-import sys
 
 FRONT_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*\n?", re.DOTALL)
 
@@ -94,7 +93,7 @@ def retrieve(kb_dir, task_text, paths, top_n=8):
             if not name.endswith(".md"):
                 continue
             fp = os.path.join(root, name)
-            with open(fp, encoding="utf-8") as f:
+            with open(fp, encoding="utf-8", errors="replace") as f:
                 meta, _ = parse_frontmatter(f.read())
             if not meta:
                 continue
@@ -173,6 +172,14 @@ def selftest():
                 f.write(f"---\nname: doc{i}\ntriggers:\n  keywords: [token]\n---\nBody.\n")
         r = retrieve(td, "token", [], top_n=2)
         assert len(r["docs"]) == 2  # capped at top_n
+
+        # Non-UTF-8 bytes in a doc body must not abort the scan (errors="replace")
+        bad = os.path.join(td, "traps", "badenc.md")
+        with open(bad, "wb") as f:
+            f.write(b"---\nname: badenc\ntriggers:\n  keywords: [zzzscan]\n---\n"
+                     b"body with a bad byte: \xff\xfe end\n")
+        r = retrieve(td, "zzzscan", [])  # would raise UnicodeDecodeError pre-fix
+        assert any(d["path"].endswith("badenc.md") for d in r["docs"])
     print("kb_retrieve selftest OK")
 
 

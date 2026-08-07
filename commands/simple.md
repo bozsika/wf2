@@ -19,6 +19,7 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
 4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
    Otherwise `MF phase-start --phase verify`, run `verify_commands` (log to `$RUN/verify.log`), exit codes decide. Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
 5. **Writeback** — only if the run surfaced knowledge the code cannot express
-   (most simple runs do not): follow `${CLAUDE_PLUGIN_ROOT}/skills/writeback-phase.md`
-   yourself — draft to `$RUN/writeback/`, run `wf_gate.py`.
+   (most simple runs do not): `MF phase-start --phase writeback`; follow
+   `${CLAUDE_PLUGIN_ROOT}/skills/writeback-phase.md` yourself — draft to
+   `$RUN/writeback/`, run `wf_gate.py`; `MF phase-end --phase writeback --status pass`.
 6. `MF set-status --status done`. One-paragraph report.

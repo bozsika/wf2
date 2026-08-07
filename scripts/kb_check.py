@@ -20,7 +20,7 @@ DEDUP_JACCARD = 0.5
 def check_doc(fp, kb_root, repo_root="."):
     """Violations for one doc. kb_root is the tree the folder rule is checked
     against (the real KB for kb_check, the staging dir for wf_gate)."""
-    with open(fp, encoding="utf-8") as f:
+    with open(fp, encoding="utf-8", errors="replace") as f:
         meta, body = parse_frontmatter(f.read())
     if meta is None:
         return ["no frontmatter"], None
@@ -135,6 +135,10 @@ def selftest():
         # large resident file
         with open(os.path.join(td, "LARGE.md"), "w", encoding="utf-8") as f:
             f.write("x" * 11000)
+        # non-UTF-8 bytes in a doc body must not abort the scan (errors="replace")
+        with open(os.path.join(kb, "traps", "badenc.md"), "wb") as f:
+            f.write(b"---\nname: badenc\ndescription: d\ntriggers:\n  keywords: [badenc_kw]\n"
+                     b"refs: [\"src/x.py\"]\n---\nbad byte: \xff\xfe end\n")
 
         r = scan(kb, repo_root=td, residents=[os.path.join(td, "CLAUDE.md"), os.path.join(td, "LARGE.md")])
         assert "traps/good.md" not in r["problems"]
@@ -151,6 +155,7 @@ def selftest():
         assert any("stale ref" in p for p in r["problems"]["guidance/badsym.md"])
         assert any("missing triggers" in p for p in r["problems"]["traps/notrig.md"])
         assert r["resident"][1]["oversize"] is True
+        assert "traps/badenc.md" not in r["problems"]  # scan didn't crash and doc is clean
     print("kb_check selftest OK")
 
 

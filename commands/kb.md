@@ -10,6 +10,9 @@ Runs on demand; it is also safe to schedule periodically (no standing process).
 1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_check.py" --kb-dir .claude/kb --repo-root .`
    (add `--resident` for project-specific always-loaded files beyond the defaults).
 2. Apply fixes per finding:
+   - **no frontmatter**: the file is not a KB doc — add frontmatter derived from
+     the body if the body holds real knowledge, otherwise move or delete the
+     file. Never invent triggers or refs.
    - **stale ref**: open the doc; repoint the ref if the target moved; delete the
      claim the dead ref anchored; if the knowledge itself is now wrong, rewrite or
      delete the doc.

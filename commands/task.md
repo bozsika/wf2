@@ -53,15 +53,15 @@ The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun in
 
 **3 Implement** — `MF phase-start --phase implement --attempt A`; dispatch:
 > Read and follow `$SKILLS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <paths>. Attempt: A. Prior findings (A > 1): `$RUN/review.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
-`MF phase-end` with the returned status and tokens.
+`MF phase-end` with the returned status and tokens: `DONE` → `--status pass`; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
 > Read and follow `$SKILLS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <paths>. Write `$RUN/review.md`.
-`MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review.md`.
+`MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review.md` — `PLAN-DEFECT` also maps to `--status fail`, then escalate per the loop gate.
 
 **5 Verify** —
 - With `--user-verify`: skip all automation. `MF set-status --run-dir "$RUN" --status waiting_user --question "<what the user should check>" --context "<run-id>"`. Tell the user what to test and to answer via `/wf:resume <run-id>`. **Stop here.** The user's answer is the verdict.
-- Otherwise: `MF phase-start --phase verify --attempt A`. Run each `verify_commands` entry via Bash as `<cmd> > "$RUN/verify.log" 2>&1`; the exit codes decide pass/fail — do not read the log. If `phase_tools.verify` is non-empty, dispatch a subagent with `$SKILLS/verify-phase.md` (it writes `$RUN/verify.md`) instead of running commands yourself. `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto`.
+- Otherwise: `MF phase-start --phase verify --attempt A`. Truncate the log once (`: > "$RUN/verify.log"`), then run each `verify_commands` entry via Bash as `<cmd> >> "$RUN/verify.log" 2>&1`; the exit codes decide pass/fail — do not read the log. If `phase_tools.verify` is non-empty, dispatch a subagent with `$SKILLS/verify-phase.md` (it writes `$RUN/verify.md`) instead of running commands yourself. `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto`.
 
 **6 Loop gate (you, the orchestrator)** —
 - Review `PASS` **and** verify pass → Phase 7.

@@ -35,6 +35,8 @@ def save(run_dir, m):
 
 
 def cmd_create(a):
+    if os.path.exists(os.path.join(a.run_dir, MANIFEST)):
+        raise SystemExit("run exists: %s -- use /wf:resume or a new slug" % a.run_dir)
     os.makedirs(a.run_dir, exist_ok=True)
     save(a.run_dir, {
         "id": a.id, "workflow": a.workflow, "status": "running", "spec": norm(a.spec),
@@ -124,8 +126,11 @@ def cmd_set_subtask(a):
 def cmd_read(a):
     m = load(a.run_dir)
     if a.field:
-        for part in a.field.split("."):
-            m = m[part]
+        try:
+            for part in a.field.split("."):
+                m = m[part]
+        except (KeyError, TypeError):
+            raise SystemExit("no such field: %s" % a.field)
     print(json.dumps(m, indent=2))
 
 
@@ -184,6 +189,28 @@ def selftest():
             assert False, "set-subtask should raise SystemExit for unknown n"
         except SystemExit as e:
             assert "no subtask" in str(e)
+
+        # Test SystemExit: read --field with a bad path gives a clean error, not a traceback
+        try:
+            main(["read", "--run-dir", run, "--field", "kb.nope"])
+            assert False, "read --field should raise SystemExit for missing key"
+        except SystemExit as e:
+            assert "no such field" in str(e)
+        try:
+            main(["read", "--run-dir", run, "--field", "phases.0.phase.extra"])
+            assert False, "read --field should raise SystemExit when a segment isn't a dict"
+        except SystemExit as e:
+            assert "no such field" in str(e)
+
+        # Test SystemExit: create over an existing manifest must not clobber it
+        before = load(run)
+        try:
+            main(["create", "--run-dir", run, "--id", "r1", "--workflow", "task", "--spec", "spec.md"])
+            assert False, "create should raise SystemExit when a manifest already exists"
+        except SystemExit as e:
+            assert "run exists" in str(e)
+        assert load(run) == before, "create must not have modified the existing manifest"
+        assert load(run)["phases"], "existing phase history must survive a repeat create"
 
         # Test path normalization
         run2 = os.path.join(td, "r2")
