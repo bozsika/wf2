@@ -1,0 +1,30 @@
+---
+description: KB maintenance — detect and fix staleness, size, duplication; resident budget report
+---
+
+# /wf:kb
+
+The KB is version-controlled — edit autonomously; the user reviews via git diff.
+Runs on demand; it is also safe to schedule periodically (no standing process).
+
+1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_check.py" --kb-dir .claude/kb --repo-root .`
+   (add `--resident` for project-specific always-loaded files beyond the defaults).
+2. Apply fixes per finding:
+   - **stale ref**: open the doc; repoint the ref if the target moved; delete the
+     claim the dead ref anchored; if the knowledge itself is now wrong, rewrite or
+     delete the doc.
+   - **body exceeds cap**: tighten — dense, no filler. Split only if there are
+     genuinely two fact-clusters.
+   - **missing triggers/refs**: derive them from the body. If impossible, the doc
+     has no anchored claim — flag it to the user rather than invent.
+   - **invalid folder**: move the doc to the right folder.
+   - **dedup candidates**: read both; merge into one doc, delete the other.
+3. **Resident budget**: report each resident file's size. For oversize ones,
+   propose specific cuts — content that belongs in the KB (retrieved on demand)
+   is the usual offender; offer to move it.
+4. **Convention → script candidates**: scan `guidance/` for conventions that are
+   mechanical multi-step procedures (fixed commands, fixed transformations). List
+   each with a one-line script sketch **for the user to approve** — do not create
+   scripts unapproved.
+5. Rerun `kb_check.py`; report before/after problem counts and the `git status`
+   of KB edits.
