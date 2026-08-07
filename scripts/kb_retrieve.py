@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""KB retrieval: match task text + file paths against KB doc triggers.
+
+Home of the shared frontmatter parser (imported by kb_check.py and wf_gate.py).
+Python 3 stdlib only. Output: JSON on stdout."""
+import argparse
+import json
+import os
+import re
+import sys
+
+FRONT_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*\n?", re.DOTALL)
+
+
+def _value(v):
+    v = v.strip()
+    if v.startswith("[") and v.endswith("]"):
+        inner = v[1:-1].strip()
+        return [p.strip().strip("'\"") for p in inner.split(",")] if inner else []
+    return v.strip("'\"")
+
+
+def parse_frontmatter(text):
+    """Parse the KB frontmatter subset: `key: scalar`, `key: [a, b]` inline lists,
+    one nesting level (`triggers:` with indented children). Inline lists only --
+    that is the format the writeback gate enforces. Returns (meta, body); meta is
+    None when there is no frontmatter block."""
+    m = FRONT_RE.match(text)
+    if not m:
+        return None, text
+    meta, nested = {}, None
+    for line in m.group(1).split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, val = line.strip().partition(":")
+        if not sep:
+            continue
+        val = val.strip()
+        if line[0] in " \t" and nested is not None:
+            nested[key] = _value(val)
+        elif val == "":
+            meta[key] = nested = {}
+        else:
+            meta[key] = _value(val)
+            nested = None
+    return meta, text[m.end():]
+
+
+def norm(path):
+    p = path.replace("\\", "/")
+    return p[2:] if p.startswith("./") else p
+
+
+def glob_to_re(pat):
+    """Glob -> compiled regex with ** support (fnmatch has none). Anchored both ends."""
+    pat, out, i = norm(pat), [], 0
+    while i < len(pat):
+        if pat[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def score(meta, task_text, paths):
+    trig = meta.get("triggers") or {}
+    if not isinstance(trig, dict):
+        return 0
+    text = task_text.lower()
+    s = sum(1 for kw in trig.get("keywords") or []
+            if re.search(r"\b%s\b" % re.escape(kw.lower()), text))
+    for pat in trig.get("paths") or []:
+        rx = glob_to_re(pat)
+        if any(rx.match(norm(p)) for p in paths):
+            s += 1
+    return s
+
+
+def retrieve(kb_dir, task_text, paths, top_n=8):
+    scored = []
+    for root, _dirs, files in os.walk(kb_dir):
+        for name in sorted(files):
+            if not name.endswith(".md"):
+                continue
+            fp = os.path.join(root, name)
+            with open(fp, encoding="utf-8") as f:
+                meta, _ = parse_frontmatter(f.read())
+            if not meta:
+                continue
+            s = score(meta, task_text, paths)
+            if s > 0:
+                scored.append({"path": norm(fp), "score": s, "bytes": os.path.getsize(fp)})
+    scored.sort(key=lambda d: (-d["score"], d["path"]))
+    docs = scored[:top_n]
+    return {"coverage": "matched" if docs else "none", "docs": docs}
+
+
+def selftest():
+    import tempfile
+    doc = ("---\n"
+           "name: session-token-refresh\n"
+           "description: Why sessions refresh eagerly\n"
+           "triggers:\n"
+           '  paths: ["src/auth/**"]\n'
+           "  keywords: [session, token]\n"
+           'refs: ["src/auth/session.ts"]\n'
+           "---\n"
+           "Body.\n")
+    meta, body = parse_frontmatter(doc)
+    assert meta["name"] == "session-token-refresh"
+    assert meta["triggers"]["keywords"] == ["session", "token"]
+    assert meta["triggers"]["paths"] == ["src/auth/**"]
+    assert meta["refs"] == ["src/auth/session.ts"]
+    assert body == "Body.\n"
+    assert parse_frontmatter("no frontmatter")[0] is None
+
+    assert glob_to_re("src/auth/**").match("src/auth/session.ts")
+    assert glob_to_re("src/auth/**").match("src/auth/deep/session.ts")
+    assert not glob_to_re("src/auth/**").match("src/other/session.ts")
+    assert glob_to_re("**/*.ts").match("a/b/c.ts")
+    assert glob_to_re("**/*.ts").match("c.ts")
+    assert glob_to_re("*.ts").match("c.ts") and not glob_to_re("*.ts").match("a/c.ts")
+
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "traps"))
+        with open(os.path.join(td, "traps", "auth.md"), "w", encoding="utf-8") as f:
+            f.write(doc)
+        r = retrieve(td, "fix the session bug", [])
+        assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
+        assert r["docs"][0]["bytes"] > 0
+        r = retrieve(td, "unrelated text", ["src\\auth\\session.ts"])  # backslash input
+        assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
+        assert retrieve(td, "nothing relevant here", [])["coverage"] == "none"
+    print("kb_retrieve selftest OK")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--kb-dir", default=".claude/kb")
+    ap.add_argument("--task-file", help="file containing the task text (e.g. the spec)")
+    ap.add_argument("--task-text", default="")
+    ap.add_argument("--paths", nargs="*", default=[],
+                    help="repo-relative edited/target file paths")
+    ap.add_argument("--top-n", type=int, default=8)
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args(argv)
+    if args.selftest:
+        selftest()
+        return
+    text = args.task_text
+    if args.task_file:
+        with open(args.task_file, encoding="utf-8") as f:
+            text += "\n" + f.read()
+    if not os.path.isdir(args.kb_dir):
+        print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
+        return
+    print(json.dumps(retrieve(args.kb_dir, text, args.paths, args.top_n), indent=2))
+
+
+if __name__ == "__main__":
+    main()
