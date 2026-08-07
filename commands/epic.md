@@ -30,7 +30,7 @@ Repeat until no subtask is `pending`:
 - Each ready subtask `n` runs the `/wf:task` pipeline (phases 0–7 as defined there) with run dir `$RUN/subtasks/<n>` and its own manifest (`MF create --run-dir "$RUN/subtasks/<n>" --id <epic-id>-s<n> --workflow task --spec spec.md --loop-limit <loop_limit>`), with two epic overrides:
   - **Verify**: with epic `--user-verify`, subtasks never wait individually — skip the subtask verify phase entirely; the review verdict alone gates the loop. The single user verification happens once, at epic end.
   - **Writeback**: skipped per subtask; one epic-level writeback runs at the end.
-- **Parallelism**: dispatch the current phase-subagents of all ready subtasks **in a single message** (parallel Task tool calls). Phase order within one subtask stays strict.
+- **Parallelism**: only the read-only phases parallelize. Dispatch phases 0–2 (retrieve/research/plan) of all ready subtasks **in a single message** (parallel Task tool calls). Phases 3–6 (implement/review/verify) run **one subtask at a time** — they share one working tree, so concurrent subtasks would build and test half-finished states and review each other's `git diff`. Phase order within one subtask stays strict.
 - On subtask completion: `MF set-subtask --run-dir "$RUN" --n <n> --status done`.
 - A subtask that ends `skipped` (loop exhaustion) or escalates (`PLAN-DEFECT`/`BLOCKED`): `set-subtask … --status skipped`, `MF add-escalation --run-dir "$RUN" --phase "subtask-<n>" --reason "<…>"` for escalations, then mark every transitive dependent `skipped` too. **The rest of the graph continues.**
 

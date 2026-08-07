@@ -10,7 +10,9 @@ Inputs: epic spec path, epic run dir, KB doc paths.
    expected behaviour, the success criteria. No how; a spec is not a plan.
 3. Encode ordering and effects as `deps`: a subtask lists the numbers of subtasks
    it depends on. Where a later subtask consumes an earlier one's output, name the
-   shared files/interfaces in the later subtask's spec so its planner knows.
+   shared files/interfaces in the later subtask's spec so its planner knows. Two
+   subtasks that touch the same files must be dep-ordered, never left independent —
+   otherwise the later one plans against code the earlier one has already changed.
 4. Prefer few, coarse subtasks over many thin ones; every subtask must be
    verifiable on its own.
 5. Write `<run-dir>/graph.json`:
