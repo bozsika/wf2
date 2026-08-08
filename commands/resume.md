@@ -7,7 +7,7 @@ argument-hint: <run-id>
 
 **First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` (and
 `${CLAUDE_PLUGIN_ROOT}/commands/epic.md` for epic runs) — they define the
-pipeline you are resuming, the `SCRIPTS`/`SKILLS`/`MF` shorthand, and the
+pipeline you are resuming, the `SCRIPTS`/`PROMPTS`/`MF` shorthand, and the
 **Orchestrator discipline (binding)**, which applies here too — except for
 `simple` runs, which stay inline.
 
@@ -16,7 +16,7 @@ pipeline you are resuming, the `SCRIPTS`/`SKILLS`/`MF` shorthand, and the
 Pipeline order (workflow `task`, and each epic subtask):
 retrieve → research (conditional) → plan (+ retrieval rerun) →
 [implement → review → verify → loop gate] × loop_limit → writeback.
-Phase prompts are in `$SKILLS/*.md`, dispatched exactly as `/wf:task` describes;
+Phase prompts are in `$PROMPTS/*.md`, dispatched exactly as `/wf:task` describes;
 epic phases (`decompose`, subtask dispatch, `integrate-verify`, writeback) exactly
 as `/wf:epic` describes.
 

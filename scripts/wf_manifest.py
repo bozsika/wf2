@@ -151,12 +151,12 @@ def selftest():
         m = load(run)
         assert m["phases"][0]["status"] == "pass" and m["phases"][0]["agent_tokens"] == 41200
         assert m["phases"][0]["started"] and m["phases"][0]["ended"]
-        main(["set-kb", "--run-dir", run, "--docs", "kb/traps/a.md",
+        main(["set-kb", "--run-dir", run, "--docs", "kb/failure-modes/a.md",
               "--coverage", "matched", "--bytes", "900"])
-        main(["set-kb", "--run-dir", run, "--docs", "kb/traps/a.md", "kb/guidance/b.md",
+        main(["set-kb", "--run-dir", run, "--docs", "kb/failure-modes/a.md", "kb/conventions/b.md",
               "--bytes", "500", "--append"])
         m = load(run)
-        assert m["kb"]["docs"] == ["kb/traps/a.md", "kb/guidance/b.md"]
+        assert m["kb"]["docs"] == ["kb/failure-modes/a.md", "kb/conventions/b.md"]
         assert m["kb"]["bytes"] == 1400 and m["kb"]["coverage"] == "matched"
         try:
             main(["set-status", "--run-dir", run, "--status", "waiting_user", "--question", "ok?"])

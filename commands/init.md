@@ -7,13 +7,14 @@ description: Scaffold the project-side KB and workflow directories
 Create the following in the current project. Skip anything that exists — never
 overwrite.
 
-- Directories: `.claude/kb/decisions/`, `.claude/kb/vocabulary/`,
-  `.claude/kb/guidance/`, `.claude/kb/traps/`, `.claude/wf/runs/`,
+- Directories: `.claude/kb/decisions/`, `.claude/kb/domain/`,
+  `.claude/kb/conventions/`, `.claude/kb/failure-modes/`, `.claude/wf/runs/`,
   `.claude/wf/specs/`, `.claude/agents/`.
 - `.claude/wf/config.json`:
 
       {
         "spec_source": "manual",
+        "kb_dir": ".claude/kb",
         "plan_topics": [],
         "phase_tools": { "research": [], "verify": [] },
         "phase_agents": {
@@ -30,6 +31,10 @@ overwrite.
         "loop_limit": 3,
         "agent_token_budget": 100000
       }
+
+  `kb_dir` points commands at the KB tree; change it to reuse an existing
+  project knowledge base instead of `.claude/kb` (folder names must still be
+  ones `kb_check.py`'s `VALID_FOLDERS` recognizes).
 
 - Three agent files in `.claude/agents/` — frontmatter is where a phase's model
   and effort live; all three share the same body:
@@ -60,9 +65,9 @@ overwrite.
 
       One fact-cluster per file. The folder is the document type:
       decisions/ — why a choice was made, alternatives rejected
-      vocabulary/ — terms the code encodes only implicitly
-      guidance/ — what to do where no code exemplar exists
-      traps/ — things that look right but are wrong here
+      domain/ — terms and concepts the code encodes only implicitly
+      conventions/ — what to do where no code exemplar exists
+      failure-modes/ — things that look right but are wrong here
 
       Only knowledge the code cannot express. Structure and current behaviour
       are read from code, never stored here. Never invent knowledge to fill a

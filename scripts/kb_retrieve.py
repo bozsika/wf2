@@ -132,8 +132,8 @@ def selftest():
     assert glob_to_re("*.ts").match("c.ts") and not glob_to_re("*.ts").match("a/c.ts")
 
     with tempfile.TemporaryDirectory() as td:
-        os.makedirs(os.path.join(td, "traps"))
-        with open(os.path.join(td, "traps", "auth.md"), "w", encoding="utf-8") as f:
+        os.makedirs(os.path.join(td, "failure-modes"))
+        with open(os.path.join(td, "failure-modes", "auth.md"), "w", encoding="utf-8") as f:
             f.write(doc)
         r = retrieve(td, "fix the session bug", [])
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
@@ -155,9 +155,9 @@ def selftest():
                 '  keywords: [session, token]\n'
                 "---\n"
                 "Body.\n")
-        with open(os.path.join(td, "traps", "z.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join(td, "failure-modes", "z.md"), "w", encoding="utf-8") as f:
             f.write(doc2)
-        with open(os.path.join(td, "traps", "a.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join(td, "failure-modes", "a.md"), "w", encoding="utf-8") as f:
             f.write(doc3)
         # Test score-desc: all have score 2 now, verify path-asc sort
         r = retrieve(td, "session token", [])
@@ -168,13 +168,13 @@ def selftest():
         assert paths == sorted(paths)
         # Test top-n cap: add more docs and cap at top_n=2
         for i in range(10):
-            with open(os.path.join(td, "traps", f"doc{i}.md"), "w", encoding="utf-8") as f:
+            with open(os.path.join(td, "failure-modes", f"doc{i}.md"), "w", encoding="utf-8") as f:
                 f.write(f"---\nname: doc{i}\ntriggers:\n  keywords: [token]\n---\nBody.\n")
         r = retrieve(td, "token", [], top_n=2)
         assert len(r["docs"]) == 2  # capped at top_n
 
         # Non-UTF-8 bytes in a doc body must not abort the scan (errors="replace")
-        bad = os.path.join(td, "traps", "badenc.md")
+        bad = os.path.join(td, "failure-modes", "badenc.md")
         with open(bad, "wb") as f:
             f.write(b"---\nname: badenc\ntriggers:\n  keywords: [zzzscan]\n---\n"
                      b"body with a bad byte: \xff\xfe end\n")

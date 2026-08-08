@@ -11,8 +11,8 @@ You implement one plan. Minimalism rules are binding:
 Inputs: spec path, plan path, run dir, KB doc paths; on attempt > 1 also the paths
 of `review.md` and the verify output with the prior findings.
 
-1. Read spec, plan, and KB docs (traps especially — they describe things that look
-   right but are wrong here). On retry, read the prior findings first.
+1. Read spec, plan, and KB docs (failure modes especially — they describe things that
+   look right but are wrong here). On retry, read the prior findings first.
 2. Implement per the plan, including tests for the changed behaviour. On retry, fix
    the findings at root cause, not symptom.
 3. Run the tests you wrote or touched; make them pass before returning.

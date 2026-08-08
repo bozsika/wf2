@@ -10,7 +10,7 @@ Checklist — every dimension, findings with file:line:
 
 1. **Correctness vs spec** — are the success criteria actually met?
 2. **Conformance vs plan** — structure, contracts, responsibilities as planned?
-3. **KB traps** — does the change step on any retrieved trap or guidance doc?
+3. **KB failure modes** — does the change step on any retrieved failure-mode or convention doc?
 4. **Over-engineering** — unneeded abstractions, speculative flexibility,
    reinvented stdlib or existing helpers, dead code. Flag for deletion.
 5. **Tests** — do they exercise the changed behaviour? Would they fail if it broke?

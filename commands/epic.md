@@ -7,7 +7,7 @@ argument-hint: <spec-file> [--user-verify]
 
 Arguments: `$ARGUMENTS` — epic spec file, plus optional `--user-verify`.
 
-**First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` — subtasks run that pipeline, and its shorthand (`SCRIPTS`/`SKILLS`/`MF`) and **Orchestrator discipline (binding)** apply here verbatim: never read code, KB doc bodies, or diffs; fresh subagent per heavy phase; dispatch each phase with its `phase_agents` agent as `subagent_type` (`decompose` and `integrate-verify` included); ~300-token returns; manifest write on every transition; record agent tokens from Task tool results.
+**First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` — subtasks run that pipeline, and its shorthand (`SCRIPTS`/`PROMPTS`/`MF`) and **Orchestrator discipline (binding)** apply here verbatim: never read code, KB doc bodies, or diffs; fresh subagent per heavy phase; dispatch each phase with its `phase_agents` agent as `subagent_type` (`decompose` and `integrate-verify` included); ~300-token returns; manifest write on every transition; record agent tokens from Task tool results.
 
 ## Setup
 
@@ -17,7 +17,7 @@ As `/wf:task` setup, but `--workflow epic`. `RUN` = `.claude/wf/runs/<YYYY-MM-DD
 
 `MF phase-start --phase decompose`; dispatch a subagent:
 
-> Read and follow `$SKILLS/decompose-phase.md`. Epic spec: `$RUN/spec.md`. Run dir: `$RUN`. KB docs: <paths>.
+> Read and follow `$PROMPTS/decompose-phase.md`. Epic spec: `$RUN/spec.md`. Run dir: `$RUN`. KB docs: <paths>.
 
 It writes `$RUN/subtasks/<n>/spec.md` and `$RUN/graph.json`. Then:
 `MF init-subtasks --run-dir "$RUN" --graph "$RUN/graph.json"` and `MF phase-end --phase decompose --status pass --agent-tokens <n> --artifact graph.json`.
@@ -38,7 +38,7 @@ Repeat until no subtask is `pending`:
 
 `MF phase-start --phase integrate-verify`; dispatch a subagent:
 
-> Read and follow `$SKILLS/verify-phase.md`. Scope: cross-subtask integration. Epic spec: `$RUN/spec.md`; subtask specs: `$RUN/subtasks/*/spec.md`. Verify commands: <config `verify_commands`>; tools: <config `phase_tools.verify`>. Output: `$RUN/integrate.md`.
+> Read and follow `$PROMPTS/verify-phase.md`. Scope: cross-subtask integration. Epic spec: `$RUN/spec.md`; subtask specs: `$RUN/subtasks/*/spec.md`. Verify commands: <config `verify_commands`>; tools: <config `phase_tools.verify`>. Output: `$RUN/integrate.md`.
 
 `MF phase-end` with its verdict. On `FAIL` → escalate (add-escalation + `set-status --status waiting_user --kind escalation`, tell the user, stop) — there is no epic-level retry loop.
 

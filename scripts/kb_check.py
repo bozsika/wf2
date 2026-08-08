@@ -6,18 +6,36 @@ for wf_gate.py. Python 3 stdlib only. JSON on stdout."""
 import argparse
 import json
 import os
+import re
 import sys
+from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kb_retrieve import parse_frontmatter, norm
 
-VALID_FOLDERS = {"decisions", "vocabulary", "guidance", "traps"}
+VALID_FOLDERS = {"decisions", "domain", "conventions", "failure-modes"}
 SIZE_CAP_LINES = 150
 RESIDENT_CAP_BYTES = 10000
 DEDUP_JACCARD = 0.5
+STALE_AFTER_DAYS = 180
+
+DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 
 
-def check_doc(fp, kb_root, repo_root="."):
+def verified_age_days(meta, today=None):
+    """Days since the doc's `verified:` date, or None when it is absent or
+    unparseable — those are reported as their own problem, not as staleness."""
+    raw = meta.get("verified")
+    if not isinstance(raw, str) or not DATE_RE.match(raw.strip()):
+        return None
+    try:
+        stamped = date.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    return ((today or date.today()) - stamped).days
+
+
+def check_doc(fp, kb_root, repo_root=".", today=None):
     """Violations for one doc. kb_root is the tree the folder rule is checked
     against (the real KB for kb_check, the staging dir for wf_gate)."""
     with open(fp, encoding="utf-8", errors="replace") as f:
@@ -30,6 +48,17 @@ def check_doc(fp, kb_root, repo_root="."):
         problems.append("missing triggers")
     if not meta.get("refs"):
         problems.append("missing refs")
+    if not meta.get("verified"):
+        problems.append("missing verified date")
+    elif verified_age_days(meta, today) is None:
+        problems.append("unparseable verified date: %s" % meta.get("verified"))
+    else:
+        age = verified_age_days(meta, today)
+        if age > STALE_AFTER_DAYS:
+            problems.append("stale: verified %d days ago (cap %d) -- re-confirm "
+                            "against the code, then restamp" % (age, STALE_AFTER_DAYS))
+        elif age < 0:
+            problems.append("verified date is in the future: %s" % meta.get("verified"))
     if len(body.strip().splitlines()) > SIZE_CAP_LINES:
         problems.append("body exceeds %d lines" % SIZE_CAP_LINES)
     folder = norm(os.path.relpath(fp, kb_root)).split("/")[0]
@@ -62,7 +91,7 @@ def keyword_overlap(a, b):
     return len(a & b) / len(a | b)
 
 
-def scan(kb_dir, repo_root=".", residents=()):
+def scan(kb_dir, repo_root=".", residents=(), today=None):
     per_doc, metas = {}, {}
     for root, _dirs, files in os.walk(kb_dir):
         for name in sorted(files):
@@ -72,7 +101,7 @@ def scan(kb_dir, repo_root=".", residents=()):
             rel = norm(os.path.relpath(fp, kb_dir))
             if "/" not in rel:
                 continue  # files at KB root (e.g. README.md) are not docs
-            problems, meta = check_doc(fp, kb_dir, repo_root)
+            problems, meta = check_doc(fp, kb_dir, repo_root, today)
             if problems:
                 per_doc[rel] = problems
             if meta:
@@ -97,25 +126,30 @@ def selftest():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         kb = os.path.join(td, "kb")
-        for d in ("traps", "guidance", "misc"):
+        for d in ("failure-modes", "conventions", "misc"):
             os.makedirs(os.path.join(kb, d))
         os.makedirs(os.path.join(td, "src"))
         with open(os.path.join(td, "src", "x.py"), "w", encoding="utf-8") as f:
             f.write("def do_thing():\n    pass\n")
 
-        def doc(rel, name, kws, refs, body="Body.\n"):
+        # Fixed clock so the staleness assertions never drift with the calendar.
+        now = date(2026, 6, 1)
+        fresh = "2026-05-01"          # 31 days old
+        long_ago = "2025-01-01"       # ~516 days old
+
+        def doc(rel, name, kws, refs, body="Body.\n", verified=fresh):
             with open(os.path.join(kb, rel), "w", encoding="utf-8") as f:
                 f.write("---\nname: %s\ndescription: d\ntriggers:\n  keywords: [%s]\n"
-                        "refs: [%s]\n---\n%s"
+                        "refs: [%s]\nverified: %s\n---\n%s"
                         % (name, ", ".join(kws),
-                           ", ".join('"%s"' % r for r in refs), body))
+                           ", ".join('"%s"' % r for r in refs), verified, body))
 
-        doc("traps/good.md", "good", ["alpha", "beta"], ["src/x.py#do_thing"])
-        doc("traps/stale.md", "stale", ["gamma"], ["src/gone.py"])
+        doc("failure-modes/good.md", "good", ["alpha", "beta"], ["src/x.py#do_thing"])
+        doc("failure-modes/stale.md", "stale", ["gamma"], ["src/gone.py"])
         doc("misc/lost.md", "lost", ["delta"], ["src/x.py"])
-        doc("guidance/dup1.md", "dup1", ["one", "two", "three"], ["src/x.py"])
-        doc("guidance/dup2.md", "dup2", ["one", "two", "four"], ["src/x.py"])
-        doc("traps/fat.md", "fat", ["epsilon"], ["src/x.py"], body="x\n" * 200)
+        doc("conventions/dup1.md", "dup1", ["one", "two", "three"], ["src/x.py"])
+        doc("conventions/dup2.md", "dup2", ["one", "two", "four"], ["src/x.py"])
+        doc("failure-modes/fat.md", "fat", ["epsilon"], ["src/x.py"], body="x\n" * 200)
         with open(os.path.join(kb, "README.md"), "w", encoding="utf-8") as f:
             f.write("format doc, not a KB doc\n")
         with open(os.path.join(td, "CLAUDE.md"), "w", encoding="utf-8") as f:
@@ -123,39 +157,65 @@ def selftest():
 
         # Edge cases for complete branch coverage
         # no frontmatter
-        with open(os.path.join(kb, "traps", "nofm.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join(kb, "failure-modes", "nofm.md"), "w", encoding="utf-8") as f:
             f.write("Just body, no frontmatter\n")
         # missing refs
-        doc("guidance/norefs.md", "norefs", ["norefs_kw"], [])
+        doc("conventions/norefs.md", "norefs", ["norefs_kw"], [])
         # symbol not in file
-        doc("guidance/badsym.md", "badsym", ["badsym_kw"], ["src/x.py#missing_symbol"])
+        doc("conventions/badsym.md", "badsym", ["badsym_kw"], ["src/x.py#missing_symbol"])
         # missing triggers (empty keywords and no paths)
-        with open(os.path.join(kb, "traps", "notrig.md"), "w", encoding="utf-8") as f:
-            f.write("---\nname: notrig\ndescription: d\ntriggers:\nrefs: [\"src/x.py\"]\n---\nBody.\n")
+        with open(os.path.join(kb, "failure-modes", "notrig.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: notrig\ndescription: d\ntriggers:\nrefs: [\"src/x.py\"]\n"
+                    "verified: %s\n---\nBody.\n" % fresh)
+        # staleness: past the cap, unparseable, absent, and in the future
+        doc("conventions/old.md", "old", ["old_kw"], ["src/x.py"], verified=long_ago)
+        doc("conventions/baddate.md", "baddate", ["baddate_kw"], ["src/x.py"],
+            verified="last Tuesday")
+        with open(os.path.join(kb, "conventions", "noverified.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: noverified\ndescription: d\ntriggers:\n"
+                    "  keywords: [noverified_kw]\nrefs: [\"src/x.py\"]\n---\nBody.\n")
+        doc("conventions/future.md", "future", ["future_kw"], ["src/x.py"],
+            verified="2027-01-01")
         # large resident file
         with open(os.path.join(td, "LARGE.md"), "w", encoding="utf-8") as f:
             f.write("x" * 11000)
         # non-UTF-8 bytes in a doc body must not abort the scan (errors="replace")
-        with open(os.path.join(kb, "traps", "badenc.md"), "wb") as f:
+        with open(os.path.join(kb, "failure-modes", "badenc.md"), "wb") as f:
             f.write(b"---\nname: badenc\ndescription: d\ntriggers:\n  keywords: [badenc_kw]\n"
-                     b"refs: [\"src/x.py\"]\n---\nbad byte: \xff\xfe end\n")
+                     b"refs: [\"src/x.py\"]\nverified: 2026-05-01\n---\nbad byte: \xff\xfe end\n")
 
-        r = scan(kb, repo_root=td, residents=[os.path.join(td, "CLAUDE.md"), os.path.join(td, "LARGE.md")])
-        assert "traps/good.md" not in r["problems"]
-        assert any("stale ref" in p for p in r["problems"]["traps/stale.md"])
+        r = scan(kb, repo_root=td, residents=[os.path.join(td, "CLAUDE.md"), os.path.join(td, "LARGE.md")],
+                 today=now)
+        assert "failure-modes/good.md" not in r["problems"]
+        assert any("stale ref" in p for p in r["problems"]["failure-modes/stale.md"])
         assert any("invalid folder" in p for p in r["problems"]["misc/lost.md"])
-        assert any("exceeds" in p for p in r["problems"]["traps/fat.md"])
+        assert any("exceeds" in p for p in r["problems"]["failure-modes/fat.md"])
         assert not any(rel.startswith("README") for rel in r["problems"])
         assert r["dedup_candidates"] == [
-            {"a": "guidance/dup1.md", "b": "guidance/dup2.md", "overlap": 0.5}]
+            {"a": "conventions/dup1.md", "b": "conventions/dup2.md", "overlap": 0.5}]
         assert r["resident"][0]["oversize"] is False
         # Edge case assertions
-        assert any("no frontmatter" in p for p in r["problems"]["traps/nofm.md"])
-        assert any("missing refs" in p for p in r["problems"]["guidance/norefs.md"])
-        assert any("stale ref" in p for p in r["problems"]["guidance/badsym.md"])
-        assert any("missing triggers" in p for p in r["problems"]["traps/notrig.md"])
+        assert any("no frontmatter" in p for p in r["problems"]["failure-modes/nofm.md"])
+        assert any("missing refs" in p for p in r["problems"]["conventions/norefs.md"])
+        assert any("stale ref" in p for p in r["problems"]["conventions/badsym.md"])
+        assert any("missing triggers" in p for p in r["problems"]["failure-modes/notrig.md"])
         assert r["resident"][1]["oversize"] is True
-        assert "traps/badenc.md" not in r["problems"]  # scan didn't crash and doc is clean
+        assert "failure-modes/badenc.md" not in r["problems"]  # scan didn't crash and doc is clean
+        # Staleness
+        assert any("stale: verified" in p for p in r["problems"]["conventions/old.md"])
+        assert any("unparseable verified date" in p
+                   for p in r["problems"]["conventions/baddate.md"])
+        assert any("missing verified date" in p
+                   for p in r["problems"]["conventions/noverified.md"])
+        assert any("future" in p for p in r["problems"]["conventions/future.md"])
+        # A doc inside the cap is not flagged stale
+        assert not any("stale: verified" in p
+                       for p in r["problems"].get("failure-modes/good.md", []))
+        # verified_age_days: fixed clock, and the None paths
+        assert verified_age_days({"verified": "2026-05-01"}, now) == 31
+        assert verified_age_days({"verified": "nonsense"}, now) is None
+        assert verified_age_days({}, now) is None
+        assert verified_age_days({"verified": "2026-13-45"}, now) is None
     print("kb_check selftest OK")
 
 
@@ -165,12 +225,14 @@ def main(argv=None):
     ap.add_argument("--repo-root", default=".")
     ap.add_argument("--resident", nargs="*",
                     default=["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md"])
+    ap.add_argument("--today", help="YYYY-MM-DD; override the staleness clock (testing)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return
-    print(json.dumps(scan(args.kb_dir, args.repo_root, args.resident), indent=2))
+    today = date.fromisoformat(args.today) if args.today else None
+    print(json.dumps(scan(args.kb_dir, args.repo_root, args.resident, today), indent=2))
 
 
 if __name__ == "__main__":
