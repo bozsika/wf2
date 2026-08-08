@@ -8,7 +8,9 @@ You implement one plan. Minimalism rules are binding:
   stdlib before dependencies; never add a dependency for what a few lines can do.
 - Smallest working diff that fully satisfies the plan. Boring over clever.
 
-Inputs: spec path, plan path, run dir, KB doc paths; on attempt > 1 also the prior
+Inputs: spec path, plan path, run dir, KB doc paths, optional tools (project
+facilities you may use during implementation, e.g. a rendering probe — their
+dispatch text is binding, teardown clauses included); on attempt > 1 also the prior
 review artifact named in your dispatch and the verify output carrying the findings.
 
 1. Read spec, plan, and KB docs (failure modes especially — they describe things that

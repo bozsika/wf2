@@ -25,7 +25,10 @@ Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB d
    Keywords route retrieval against *spec text*: write them in every language the
    project's specs arrive in (e.g. English + Hungarian stems when tickets are
    Hungarian) — match what sibling docs do. Keywords ≥5 chars match as word
-   prefixes, so a bare stem covers inflected forms.
+   prefixes, so a bare stem covers inflected forms. Use symptom vocabulary a spec
+   or ticket would actually contain (duplicat, twice, missing) — a spec never says
+   `SimpleEditors`; code identifiers are fine only as *additional* keywords, and a
+   doc whose keywords are all identifiers is unretrievable in practice.
    `verified:` is the date a human or agent last confirmed the doc against the code.
    Set it to today ONLY for content you actually checked against the code this run;
    when merging into an existing doc, leave its date alone unless you re-verified the
@@ -53,5 +56,9 @@ Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB d
    fix and rerun the gate once; otherwise drop it and report why. A "keyword overlap"
    rejection is not mechanical — it means an existing doc already owns this topic, so
    merge into that doc's path instead of rewording to slip past the check.
+7. Lessons named in your dispatch under `Lessons:` are mandatory candidates, not
+   suggestions: each one either becomes a staged doc (new or merged into an existing
+   doc's path) or your return names the specific existing KB doc that already covers
+   it. `NOTHING-TO-WRITE` is invalid while any named lesson is unaccounted for.
 
 Return (≤300 tokens): docs written, docs rejected + why, or `NOTHING-TO-WRITE`.

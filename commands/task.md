@@ -56,7 +56,7 @@ The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end -
 The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun inside it.
 
 **3 Implement** — `MF phase-start --phase implement --attempt A`; dispatch:
-> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths>. Attempt: A. Prior findings (A > 1): `$RUN/review-<A-1>.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
+> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths>. Tools: <config `phase_tools.implement`>. Attempt: A. Prior findings (A > 1): `$RUN/review-<A-1>.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
 `MF phase-end` with the returned status and tokens: `DONE` → `--status pass`; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
@@ -80,7 +80,7 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 ## Phase 7 — Writeback
 
 `MF phase-start --phase writeback`; dispatch:
-> Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`.
+> Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`. Lessons (omit when you observed none): <lessons the orchestrator observed this run that the artifacts may not carry — one line each>.
 `MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
 
 **Commit** (config `auto_commit` true only): stage exactly the files changed since run start — `git status --porcelain` now, minus the paths recorded in `$RUN/pre-run-tree.txt` — plus `$RUN` and the KB writeback, and commit once, subject derived from the spec title — follow the project's commit conventions. **Never `git add -A`**; name any excluded pre-dirty path in the report. With `auto_commit` false (default), everything stays uncommitted for the user.
