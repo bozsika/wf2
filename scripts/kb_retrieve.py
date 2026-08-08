@@ -73,9 +73,12 @@ def glob_to_re(pat):
 
 
 def score(meta, task_text, paths):
+    """Returns (score, path_hit). path_hit rides into the output so a
+    description-level second filter knows which docs matched on the task's own
+    files -- those must never be dropped on prose judgment alone."""
     trig = meta.get("triggers") or {}
     if not isinstance(trig, dict):
-        return 0
+        return 0, False
     text = task_text.lower()
     # Keywords >= 5 chars match as word prefixes: agglutinative spec languages
     # (Hungarian: raktar -> raktarban/raktarrol) never match their stem whole-word.
@@ -88,11 +91,13 @@ def score(meta, task_text, paths):
             s += 1
     # A path-trigger hit means the task touches the doc's own files -- a stronger
     # signal than one keyword in prose, so it must not lose a top-n tie to one.
+    path_hit = False
     for pat in trig.get("paths") or []:
         rx = glob_to_re(pat)
         if any(rx.match(norm(p)) for p in paths):
             s += 2
-    return s
+            path_hit = True
+    return s, path_hit
 
 
 def wanted_by(meta, phase):
@@ -119,9 +124,11 @@ def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
                 meta, _ = parse_frontmatter(f.read())
             if not meta or not wanted_by(meta, phase):
                 continue
-            s = score(meta, task_text, paths)
+            s, path_hit = score(meta, task_text, paths)
             if s > 0:
-                scored.append({"path": norm(fp), "score": s, "bytes": os.path.getsize(fp)})
+                scored.append({"path": norm(fp), "score": s, "path_hit": path_hit,
+                               "description": meta.get("description", ""),
+                               "bytes": os.path.getsize(fp)})
     scored.sort(key=lambda d: (-d["score"], d["path"]))
     docs = scored[:top_n]
     # Surfaced, not silent: a hot area can match more docs than top_n; the caller
@@ -163,12 +170,15 @@ def selftest():
         r = retrieve(td, "fix the session bug", [])
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
         assert r["docs"][0]["bytes"] > 0
+        assert r["docs"][0]["description"] == "Why sessions refresh eagerly"
+        assert r["docs"][0]["path_hit"] is False
         assert r["dropped"] == 0
         # Prefix match for >=5-char keywords (agglutinative suffixes)
         r = retrieve(td, "sessions keep expiring", [])
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
         r = retrieve(td, "unrelated text", ["src\\auth\\session.ts"])  # backslash input
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 2  # path hit weighs 2
+        assert r["docs"][0]["path_hit"] is True
         assert retrieve(td, "nothing relevant here", [])["coverage"] == "none"
 
         # Test score-desc/path-asc sort order and top-n cap

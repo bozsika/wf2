@@ -25,10 +25,13 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 3. Baseline the tree: `git status --porcelain > "$RUN/pre-run-tree.txt"`. A dirty tree is not a blocker, but paths already dirty here are not this run's work — the commit step excludes them and the report names them.
 4. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
 
-## Phase 0 — Retrieve (script, no subagent)
+## Phase 0 — Retrieve (script + your selection, no subagent)
 
-`python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md"`
-Then `MF set-kb --run-dir "$RUN" --docs <doc paths…> --coverage <coverage> --bytes <sum of doc bytes>`.
+`python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --top-n 20`
+The score ranks candidates; **you** pick which are relevant, by each doc's `description`
+against the spec (descriptions are routing metadata — reading them is not reading KB bodies).
+Selection rules: a `path_hit: true` doc is never dropped; when unsure, keep; target ≤8 docs.
+Then `MF set-kb --run-dir "$RUN" --docs <selected paths…> --coverage <coverage> --bytes <sum of selected bytes>`.
 
 ## Phase 1 — Research (conditional)
 
@@ -47,9 +50,9 @@ Run only when coverage is `none` and the task is non-trivial, or the spec flags 
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
-**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list>` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Append new docs: `MF set-kb --run-dir "$RUN" --append --docs <new paths> --bytes <new bytes>`. The manifest records the **full** list.
+**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list> --top-n 20` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Select from the new candidates by description under the same rules (`path_hit` never dropped, unsure = keep, whole set still targets ≤8). Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths> --bytes <new bytes>`. The manifest records the **full selected** list.
 
-**Per-phase doc lists.** The loop phases get a filtered slice, not the full list: rerun the script with `--phase implement` and again with `--phase review`, and hand each phase its own result. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
+**Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: rerun the script with `--phase implement` and again with `--phase review` (same `--top-n 20`), intersect each result with your selected set, and hand each phase its own slice. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
 
 ## Phases 3–6 — the loop (attempt A = 1 … loop_limit)
 
