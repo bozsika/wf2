@@ -16,7 +16,7 @@ overwrite.
         "spec_source": "manual",
         "kb_dir": ".claude/kb",
         "plan_topics": [],
-        "phase_tools": { "research": [], "verify": [] },
+        "phase_tools": { "research": [], "review": [], "verify": [] },
         "phase_agents": {
           "research": "wf-phase",
           "decompose": "wf-deep",
@@ -28,13 +28,17 @@ overwrite.
           "writeback": "wf-cheap"
         },
         "verify_commands": [],
+        "auto_commit": false,
         "loop_limit": 3,
         "agent_token_budget": 100000
       }
 
   `kb_dir` points commands at the KB tree; change it to reuse an existing
   project knowledge base instead of `.claude/kb` (folder names must still be
-  ones `kb_check.py`'s `VALID_FOLDERS` recognizes).
+  ones `kb_check.py`'s `VALID_FOLDERS` recognizes). `phase_tools.review` may
+  name a project review checklist doc the review phase must apply.
+  `auto_commit` true makes runs commit their own changes (per subtask on
+  epics); false leaves everything for the user to review and commit.
 
 - Three agent files in `.claude/agents/` — frontmatter is where a phase's model
   and effort live; all three share the same body:

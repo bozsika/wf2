@@ -31,7 +31,7 @@ Repeat until no subtask is `pending`:
   - **Verify**: with epic `--user-verify`, subtasks never wait individually — skip the subtask verify phase entirely; the review verdict alone gates the loop. The single user verification happens once, at epic end.
   - **Writeback**: skipped per subtask; one epic-level writeback runs at the end.
 - **Parallelism**: only the read-only phases parallelize. Dispatch phases 0–2 (retrieve/research/plan) of all ready subtasks **in a single message** (parallel Task tool calls). Phases 3–6 (implement/review/verify) run **one subtask at a time** — they share one working tree, so concurrent subtasks would build and test half-finished states and review each other's `git diff`. Phase order within one subtask stays strict.
-- On subtask completion: `MF set-subtask --run-dir "$RUN" --n <n> --status done`.
+- On subtask completion: `MF set-subtask --run-dir "$RUN" --n <n> --status done`. With config `auto_commit` true, commit the subtask's changes now (subject from its spec title, project commit conventions) — one commit per subtask keeps the epic bisectable; a later subtask's failure never entangles an earlier one's diff.
 - A subtask that ends `skipped` (loop exhaustion) or escalates (`PLAN-DEFECT`/`BLOCKED`): `set-subtask … --status skipped`, `MF add-escalation --run-dir "$RUN" --phase "subtask-<n>" --reason "<…>"` for escalations, then mark every transitive dependent `skipped` too. **The rest of the graph continues.**
 
 ## 3 — Integrate-verify

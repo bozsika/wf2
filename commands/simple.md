@@ -23,4 +23,6 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    (most simple runs do not): `MF phase-start --phase writeback`; follow
    `${CLAUDE_PLUGIN_ROOT}/prompts/writeback-phase.md` yourself (KB dir: `$KB`) — draft to
    `$RUN/writeback/`, run `wf_gate.py`; `MF phase-end --phase writeback --status pass`.
-6. `MF set-status --status done`. One-paragraph report.
+6. `MF set-status --status done`. With config `auto_commit` true, commit the
+   run's changes plus `$RUN` (subject from the spec title, project commit
+   conventions). One-paragraph report.

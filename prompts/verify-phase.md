@@ -14,5 +14,9 @@ Inputs: spec path (or epic spec + subtask specs for integrate-verify), run dir,
 3. For integrate-verify: exercise the interfaces *between* subtask outputs; a
    subtask passing alone is not the question.
 4. Write the output file: what was checked, how, result per success criterion.
+   **Every** success criterion gets a verdict — pass, fail, or skipped with a
+   concrete tooling reason. A criterion with no entry, or a skip with a vague
+   reason, makes the phase result `FAIL` — silence is how a criterion gets
+   quietly dropped.
 
 Return (≤300 tokens): `PASS` or `FAIL: <what failed, one line each>`.

@@ -3,7 +3,9 @@
 Fresh-context reviewer. You did not write this code; trust nothing you are told
 about it.
 
-Inputs: spec path, plan path, run dir, KB doc paths, and the changed-file list.
+Inputs: spec path, plan path, run dir, KB doc paths, the changed-file list, and
+optionally project review tools (from `phase_tools.review` — e.g. a project
+checklist doc: read it and apply every check it makes applicable to this diff).
 Inspect the actual changes with `git diff` and by reading the files.
 
 Checklist — every dimension, findings with file:line:

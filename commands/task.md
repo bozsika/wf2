@@ -20,7 +20,7 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 
 ## Setup
 
-1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`. Project values win. `KB` = the resolved `kb_dir`.
+1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false. Project values win. `KB` = the resolved `kb_dir`.
 2. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<short-slug>` (today's date, slug from the spec subject). Create it; copy the spec file to `$RUN/spec.md`.
 3. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
 
@@ -57,7 +57,7 @@ The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun in
 `MF phase-end` with the returned status and tokens: `DONE` → `--status pass`; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
-> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <paths>. Write `$RUN/review.md`.
+> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <paths>. Review tools: <config `phase_tools.review`>. Write `$RUN/review.md`.
 `MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review.md` — `PLAN-DEFECT` also maps to `--status fail`, then escalate per the loop gate.
 
 **5 Verify** —
@@ -76,6 +76,8 @@ The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun in
 > Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`.
 `MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
 
+**Commit** (config `auto_commit` true only): stage the run's changed files plus `$RUN` and the KB writeback, and commit once, subject derived from the spec title — follow the project's commit conventions. With `auto_commit` false (default), everything stays uncommitted for the user.
+
 ## Report
 
-Outcome, run dir, attempts used, KB docs written/rejected, and a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3).
+Outcome, run dir, attempts used, KB docs written/rejected, and — unless auto-committed — a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3). When config `spec_source` names an issue tracker, remind the user (or do it if they've standing-authorized it) to transition the source ticket.

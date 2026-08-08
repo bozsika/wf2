@@ -79,10 +79,12 @@ def score(meta, task_text, paths):
     text = task_text.lower()
     s = sum(1 for kw in trig.get("keywords") or []
             if re.search(r"\b%s\b" % re.escape(kw.lower()), text))
+    # A path-trigger hit means the task touches the doc's own files -- a stronger
+    # signal than one keyword in prose, so it must not lose a top-n tie to one.
     for pat in trig.get("paths") or []:
         rx = glob_to_re(pat)
         if any(rx.match(norm(p)) for p in paths):
-            s += 1
+            s += 2
     return s
 
 
@@ -139,7 +141,7 @@ def selftest():
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
         assert r["docs"][0]["bytes"] > 0
         r = retrieve(td, "unrelated text", ["src\\auth\\session.ts"])  # backslash input
-        assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
+        assert r["coverage"] == "matched" and r["docs"][0]["score"] == 2  # path hit weighs 2
         assert retrieve(td, "nothing relevant here", [])["coverage"] == "none"
 
         # Test score-desc/path-asc sort order and top-n cap

@@ -22,6 +22,10 @@ Runs on demand; it is also safe to schedule periodically (no standing process).
    - **missing triggers/refs**: derive them from the body. If impossible, the doc
      has no anchored claim — flag it to the user rather than invent.
    - **invalid folder**: move the doc to the right folder.
+   - **missing/unparseable/stale `verified:` date**: spot-check the doc's core
+     claims against the code (its refs are the anchor). Claims hold → restamp
+     `verified:` to today. Claims drifted → rewrite or delete, then stamp. Never
+     restamp without checking.
    - **dedup candidates**: read both; merge into one doc, delete the other.
 3. **Resident budget**: report each resident file's size. For oversize ones,
    propose specific cuts — content that belongs in the KB (retrieved on demand)
