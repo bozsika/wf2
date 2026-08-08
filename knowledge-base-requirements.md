@@ -24,6 +24,13 @@ there instead.
 - **Nothing is auto-loaded.** A document is read only when it matches the task at hand.
 - Retrieval must also work from **the files being edited**, not only from the task description.
 - Retrieval preferably should be scripted rather than left to the model.
+- A document may narrow itself to particular phases with an optional `phases:` frontmatter
+  key (`phases: [review]`, `phases: [plan, implement]`). Omit the key and the document is
+  offered to every phase — tagging is opt-in and an untagged KB retrieves as it always did.
+  Worth tagging when a document is plainly single-audience: a review checklist that only
+  the reviewer applies, a decisions record that only informs planning. The retrieved set
+  rides in context on every model call of every loop attempt, so a document tagged out of
+  three phases stops being paid for on all of their calls.
 
 ## Content rules
 

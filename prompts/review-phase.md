@@ -17,7 +17,16 @@ Checklist — every dimension, findings with file:line:
    reinvented stdlib or existing helpers, dead code. Flag for deletion.
 5. **Tests** — do they exercise the changed behaviour? Would they fail if it broke?
 
-Write `<run-dir>/review.md`: verdict plus findings.
+**On attempt > 1, review the delta, not the whole diff.** Scope to the prior
+findings and the files changed since the last review; take the previously-passing
+parts as reviewed unless the delta plausibly disturbs them. Do not re-run the
+build or the full test suite — the verify phase runs `verify_commands` right
+after you and repeats both. Checks that are yours alone still apply to the delta,
+in particular check 5: whether the new tests fail when the behaviour breaks is
+something verify never asks.
+
+Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
+findings.
 
 Return (≤300 tokens): `PASS`, or `FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,

@@ -8,8 +8,8 @@ You implement one plan. Minimalism rules are binding:
   stdlib before dependencies; never add a dependency for what a few lines can do.
 - Smallest working diff that fully satisfies the plan. Boring over clever.
 
-Inputs: spec path, plan path, run dir, KB doc paths; on attempt > 1 also the paths
-of `review.md` and the verify output with the prior findings.
+Inputs: spec path, plan path, run dir, KB doc paths; on attempt > 1 also the prior
+review artifact named in your dispatch and the verify output carrying the findings.
 
 1. Read spec, plan, and KB docs (failure modes especially — they describe things that
    look right but are wrong here). On retry, read the prior findings first.
@@ -17,6 +17,12 @@ of `review.md` and the verify output with the prior findings.
    the findings at root cause, not symptom.
 3. Run the tests you wrote or touched; make them pass before returning.
 4. If the plan is unimplementable as written, do not improvise around it.
+5. Before returning `DONE`, reconcile the plan against what you actually shipped:
+   walk the plan's Create/Modify entries and every artefact it names. Each one is
+   either delivered, or recorded in `<run-dir>/deviations.md` with the reason it
+   was not. A promised deliverable that is silently absent is the failure this
+   step exists to catch — "out of scope for this pass" is a valid reason, but it
+   has to be written down, not assumed.
 
 Return (≤300 tokens): `DONE` + files changed + test command and result.
 Or `PLAN-DEFECT: <why the plan cannot be implemented>` or `BLOCKED: <question>`.

@@ -95,7 +95,20 @@ def score(meta, task_text, paths):
     return s
 
 
-def retrieve(kb_dir, task_text, paths, top_n=8):
+def wanted_by(meta, phase):
+    """A doc with no `phases:` key is wanted by every phase -- tagging is opt-in,
+    so an untagged KB behaves exactly as it did before phase filtering existed."""
+    if not phase:
+        return True
+    declared = meta.get("phases")
+    if not declared:
+        return True
+    if not isinstance(declared, list):
+        declared = [declared]
+    return phase in declared
+
+
+def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
     scored = []
     for root, _dirs, files in os.walk(kb_dir):
         for name in sorted(files):
@@ -104,7 +117,7 @@ def retrieve(kb_dir, task_text, paths, top_n=8):
             fp = os.path.join(root, name)
             with open(fp, encoding="utf-8", errors="replace") as f:
                 meta, _ = parse_frontmatter(f.read())
-            if not meta:
+            if not meta or not wanted_by(meta, phase):
                 continue
             s = score(meta, task_text, paths)
             if s > 0:
@@ -190,6 +203,18 @@ def selftest():
         assert len(r["docs"]) == 2  # capped at top_n
         assert r["dropped"] > 0  # the cut is reported, not silent
 
+        # Phase filtering: untagged docs are returned for every phase, so a KB
+        # that has never been tagged retrieves identically with and without --phase.
+        untagged = retrieve(td, "session token", [])
+        assert retrieve(td, "session token", [], phase="review") == untagged
+        with open(os.path.join(td, "failure-modes", "reviewonly.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("---\nname: reviewonly\nphases: [review]\n"
+                    "triggers:\n  keywords: [zzphase]\n---\nBody.\n")
+        assert retrieve(td, "zzphase", [], phase="review")["docs"]
+        assert not retrieve(td, "zzphase", [], phase="implement")["docs"]
+        assert retrieve(td, "zzphase", [])["docs"]  # no --phase: no filtering
+
         # Non-UTF-8 bytes in a doc body must not abort the scan (errors="replace")
         bad = os.path.join(td, "failure-modes", "badenc.md")
         with open(bad, "wb") as f:
@@ -208,6 +233,8 @@ def main(argv=None):
     ap.add_argument("--paths", nargs="*", default=[],
                     help="repo-relative edited/target file paths")
     ap.add_argument("--top-n", type=int, default=8)
+    ap.add_argument("--phase", help="keep only docs whose `phases:` lists this phase "
+                                    "(docs without the key are kept for every phase)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
@@ -220,7 +247,8 @@ def main(argv=None):
     if not os.path.isdir(args.kb_dir):
         print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
         return
-    print(json.dumps(retrieve(args.kb_dir, text, args.paths, args.top_n), indent=2))
+    print(json.dumps(retrieve(args.kb_dir, text, args.paths, args.top_n, args.phase),
+                     indent=2))
 
 
 if __name__ == "__main__":
