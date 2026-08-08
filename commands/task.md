@@ -16,13 +16,14 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 - Every heavy phase (research, plan, implement, review, tool-verify, writeback) runs in a **fresh subagent** (Task tool).
 - Accept at most ~300 tokens back from any subagent; the artifact files carry the detail.
 - If `phase_agents.<phase>` names an agent, dispatch that phase with it as the Task tool's `subagent_type` — the agent definition carries the model and effort. Phases with no entry use the default subagent. Applies to every dispatch below, including loop reattempts.
-- Update the manifest via `MF` at **every** phase transition, and record each subagent's token usage from the Task tool result with `phase-end --agent-tokens`.
+- Update the manifest via `MF` at **every** phase transition, and record each subagent's token usage from the Task tool result with `phase-end --agent-tokens`. When the tool result carries no usage figure, omit `--agent-tokens` entirely — metrics must never contain estimated numbers.
 
 ## Setup
 
-1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false. Project values win. `KB` = the resolved `kb_dir`.
+1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
 2. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<short-slug>` (today's date, slug from the spec subject). Create it; copy the spec file to `$RUN/spec.md`.
-3. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
+3. Baseline the tree: `git status --porcelain > "$RUN/pre-run-tree.txt"`. A dirty tree is not a blocker, but paths already dirty here are not this run's work — the commit step excludes them and the report names them.
+4. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
 
 ## Phase 0 — Retrieve (script, no subagent)
 
@@ -66,7 +67,9 @@ The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun in
 
 **6 Loop gate (you, the orchestrator)** —
 - Review `PASS` **and** verify pass → Phase 7.
-- Any phase returned `PLAN-DEFECT` or `BLOCKED` → **escalate**: `MF add-escalation --run-dir "$RUN" --phase <p> --reason "<…>"`, then `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
+- Any phase returned `PLAN-DEFECT` or `BLOCKED` → **escalate**: `MF add-escalation --run-dir "$RUN" --phase <p> --reason "<…>"`. Then:
+  - Default (`no_stops` false), or the blocker names a **security** exposure (always, `no_stops` notwithstanding): `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
+  - `no_stops` true (non-security): decide it yourself — the most defensible, most *reversible* answer. Write decision + reasoning + what would reverse it to `$RUN/escalation-answer.md`, then continue exactly as `/wf:resume` would with that answer: re-run the escalating phase with the file as extra input. Every auto-decided escalation is surfaced prominently in the report — decide-and-log, never decide-and-bury.
 - Otherwise (review `FAIL` or verify fail) and A < loop_limit → back to 3 with A+1; findings travel only as file paths.
 - A == loop_limit → `MF set-status --run-dir "$RUN" --status skipped`; report what kept failing and that state is saved for `/wf:resume <run-id>`; **stop**.
 
@@ -76,7 +79,7 @@ The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun in
 > Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`.
 `MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
 
-**Commit** (config `auto_commit` true only): stage the run's changed files plus `$RUN` and the KB writeback, and commit once, subject derived from the spec title — follow the project's commit conventions. With `auto_commit` false (default), everything stays uncommitted for the user.
+**Commit** (config `auto_commit` true only): stage exactly the files changed since run start — `git status --porcelain` now, minus the paths recorded in `$RUN/pre-run-tree.txt` — plus `$RUN` and the KB writeback, and commit once, subject derived from the spec title — follow the project's commit conventions. **Never `git add -A`**; name any excluded pre-dirty path in the report. With `auto_commit` false (default), everything stays uncommitted for the user.
 
 ## Report
 

@@ -29,6 +29,7 @@ overwrite.
         },
         "verify_commands": [],
         "auto_commit": false,
+        "no_stops": false,
         "loop_limit": 3,
         "agent_token_budget": 100000
       }
@@ -39,6 +40,9 @@ overwrite.
   name a project review checklist doc the review phase must apply.
   `auto_commit` true makes runs commit their own changes (per subtask on
   epics); false leaves everything for the user to review and commit.
+  `no_stops` true makes escalations (except security findings) self-decided
+  and logged for post-hoc review instead of waiting for the user — for
+  unattended runs; the report surfaces every auto-decision.
 
 - Three agent files in `.claude/agents/` — frontmatter is where a phase's model
   and effort live; all three share the same body:

@@ -21,4 +21,7 @@ Write `<run-dir>/review.md`: verdict plus findings.
 
 Return (≤300 tokens): `PASS`, or `FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,
-not the implementation — that escalates instead of looping.
+not the implementation — that escalates instead of looping. Or
+`BLOCKED: <question>` when a finding needs the user's decision rather than
+another implement attempt (a concrete security exposure is the canonical case —
+a retry must not decide auth schemes or permission boundaries silently).

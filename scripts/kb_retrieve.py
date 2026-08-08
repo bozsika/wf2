@@ -77,8 +77,15 @@ def score(meta, task_text, paths):
     if not isinstance(trig, dict):
         return 0
     text = task_text.lower()
-    s = sum(1 for kw in trig.get("keywords") or []
-            if re.search(r"\b%s\b" % re.escape(kw.lower()), text))
+    # Keywords >= 5 chars match as word prefixes: agglutinative spec languages
+    # (Hungarian: raktar -> raktarban/raktarrol) never match their stem whole-word.
+    # Short keywords stay whole-word so "ui" cannot match "uint".
+    s = 0
+    for kw in trig.get("keywords") or []:
+        k = re.escape(kw.lower())
+        pat = r"\b%s" % k if len(kw) >= 5 else r"\b%s\b" % k
+        if re.search(pat, text):
+            s += 1
     # A path-trigger hit means the task touches the doc's own files -- a stronger
     # signal than one keyword in prose, so it must not lose a top-n tie to one.
     for pat in trig.get("paths") or []:
@@ -104,7 +111,10 @@ def retrieve(kb_dir, task_text, paths, top_n=8):
                 scored.append({"path": norm(fp), "score": s, "bytes": os.path.getsize(fp)})
     scored.sort(key=lambda d: (-d["score"], d["path"]))
     docs = scored[:top_n]
-    return {"coverage": "matched" if docs else "none", "docs": docs}
+    # Surfaced, not silent: a hot area can match more docs than top_n; the caller
+    # should know the cut happened rather than believe coverage was complete.
+    return {"coverage": "matched" if docs else "none", "docs": docs,
+            "dropped": max(0, len(scored) - top_n)}
 
 
 def selftest():
@@ -140,6 +150,10 @@ def selftest():
         r = retrieve(td, "fix the session bug", [])
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
         assert r["docs"][0]["bytes"] > 0
+        assert r["dropped"] == 0
+        # Prefix match for >=5-char keywords (agglutinative suffixes)
+        r = retrieve(td, "sessions keep expiring", [])
+        assert r["coverage"] == "matched" and r["docs"][0]["score"] == 1
         r = retrieve(td, "unrelated text", ["src\\auth\\session.ts"])  # backslash input
         assert r["coverage"] == "matched" and r["docs"][0]["score"] == 2  # path hit weighs 2
         assert retrieve(td, "nothing relevant here", [])["coverage"] == "none"
@@ -174,6 +188,7 @@ def selftest():
                 f.write(f"---\nname: doc{i}\ntriggers:\n  keywords: [token]\n---\nBody.\n")
         r = retrieve(td, "token", [], top_n=2)
         assert len(r["docs"]) == 2  # capped at top_n
+        assert r["dropped"] > 0  # the cut is reported, not silent
 
         # Non-UTF-8 bytes in a doc body must not abort the scan (errors="replace")
         bad = os.path.join(td, "failure-modes", "badenc.md")

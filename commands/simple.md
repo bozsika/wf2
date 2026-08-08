@@ -16,6 +16,12 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    only what the task requires; reuse existing helpers; stdlib before dependencies;
    smallest working diff; nothing speculative. Add or adjust a test when behaviour
    changed. `MF phase-end --phase do --status pass`.
+   **Outgrown valve**: if mid-change the task turns out to need a real plan —
+   several files with ordering constraints, a contract to design, an approach you
+   are unsure of — stop pressing on plan-less: `MF phase-end --phase do --status
+   fail`, `MF set-status --status skipped`, revert nothing, and tell the user to
+   re-run the same spec as `/wf:task`. A mis-sized fast lane fails over, not
+   silently onward.
 4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --kind verification --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
    Otherwise `MF phase-start --phase verify`, truncate the log once (`: > "$RUN/verify.log"`),
    then run each `verify_commands` entry as `<cmd> >> "$RUN/verify.log" 2>&1`; exit codes decide. Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.

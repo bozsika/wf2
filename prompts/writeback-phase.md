@@ -22,6 +22,10 @@ Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB d
    verified: <today, YYYY-MM-DD>
    ---
    Inline `[a, b]` lists only. Body ≤150 lines, dense, no filler.
+   Keywords route retrieval against *spec text*: write them in every language the
+   project's specs arrive in (e.g. English + Hungarian stems when tickets are
+   Hungarian) — match what sibling docs do. Keywords ≥5 chars match as word
+   prefixes, so a bare stem covers inflected forms.
    `verified:` is the date a human or agent last confirmed the doc against the code.
    Set it to today ONLY for content you actually checked against the code this run;
    when merging into an existing doc, leave its date alone unless you re-verified the
