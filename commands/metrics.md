@@ -6,6 +6,9 @@ description: Report metrics over all workflow runs
 
 1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_metrics.py" --runs-dir .claude/wf/runs`
    — pass `--token-budget <agent_token_budget>` from `.claude/wf/config.json` if set.
+   When config `archive_dir` is set, pass it as a second `--runs-dir` value
+   (`--runs-dir .claude/wf/runs <archive_dir>`) — done runs live there, so omitting
+   it reports only in-flight and failed work and every rate comes out wrong.
 2. Render the JSON as short tables: rates; token spend (total, retry vs
    first-attempt, per phase, per workflow — epic subtask spend rolls up under
    epic — by status, and escalated runs); KB pull volume; budget violations;

@@ -30,6 +30,7 @@ overwrite.
         "verify_commands": [],
         "auto_commit": false,
         "no_stops": false,
+        "archive_dir": null,
         "loop_limit": 3,
         "agent_token_budget": 100000
       }
@@ -43,6 +44,11 @@ overwrite.
   `no_stops` true makes escalations (except security findings) self-decided
   and logged for post-hoc review instead of waiting for the user — for
   unattended runs; the report surfaces every auto-decision.
+  `archive_dir` (default null) moves a **done** run's written record out of
+  `.claude/wf/runs/` into `<archive_dir>/<slug>/`, keeping the active tree to
+  in-flight work only; unfinished runs stay put so `/wf:resume` still finds
+  them. Set it and `/wf:metrics` must be pointed at both directories — it reads
+  manifests, and an archived run's manifest is the one that says `done`.
 
 - Three agent files in `.claude/agents/` — frontmatter is where a phase's model
   and effort live; all three share the same body:

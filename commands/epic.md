@@ -11,7 +11,7 @@ Arguments: `$ARGUMENTS` — epic spec file, plus optional `--user-verify`.
 
 ## Setup
 
-As `/wf:task` setup, but `--workflow epic`. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<slug>`. Run phase 0 retrieval on the epic spec and record with `set-kb`.
+As `/wf:task` setup, but `--workflow epic`. `RUN` naming follows the same ticket-or-date-slug rule as `/wf:task` Setup step 2. Run phase 0 retrieval on the epic spec and record with `set-kb`.
 
 ## 1 — Decompose
 
@@ -46,7 +46,7 @@ With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$
 
 ## 4 — Writeback
 
-As `/wf:task` phase 7, once, over the whole epic — the writeback subagent reads all subtask artifacts. Then `MF set-status --status done`.
+As `/wf:task` phase 7, once, over the whole epic — the writeback subagent reads all subtask artifacts. Then `MF set-status --status done`, then that phase's **Archive** step (config `archive_dir`) over the epic run dir — subtask records travel inside it, never as separate archive entries.
 
 ## Report
 

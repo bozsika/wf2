@@ -6,15 +6,21 @@ import os
 from datetime import datetime
 
 
-def find_manifests(runs_dir):
+def find_manifests(runs_dirs):
+    """Walk one or more run roots. Archived done-runs live under a second root
+    (config `archive_dir`), so `_subtask` must be judged per-root — relpath against
+    the wrong one would misread an archived subtask as a top-level run."""
+    if isinstance(runs_dirs, str):
+        runs_dirs = [runs_dirs]
     out = []
-    for root, _dirs, files in os.walk(runs_dir):
-        if "manifest.json" in files:
-            with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
-                m = json.load(f)
-            rel = os.path.relpath(root, runs_dir).replace("\\", "/")
-            m["_subtask"] = "subtasks" in rel.split("/")  # nested under an epic run
-            out.append(m)
+    for runs_dir in runs_dirs:
+        for root, _dirs, files in os.walk(runs_dir):
+            if "manifest.json" in files:
+                with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
+                    m = json.load(f)
+                rel = os.path.relpath(root, runs_dir).replace("\\", "/")
+                m["_subtask"] = "subtasks" in rel.split("/")  # nested under an epic run
+                out.append(m)
     return out
 
 
@@ -242,6 +248,51 @@ def selftest():
         # recursive walk found the nested manifest and tagged it
         found = {m["id"]: m.get("_subtask") for m in find_manifests(td)}
         assert found["r3"] is True and found["epic1"] is False, found
+        # a bare string root still works — main() passes a list, callers may not
+        assert len(find_manifests(td)) == 7
+
+        # Multi-root: config `archive_dir` holds the done runs, so metrics must read
+        # both roots. _subtask is judged per-root — relpath against the wrong root
+        # would misread the archived subtask as a top-level run.
+        with tempfile.TemporaryDirectory() as arch:
+            def write_arch(rel, m):
+                d = os.path.join(arch, rel)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump(m, f)
+
+            write_arch("HER-900", {
+                "id": "HER-900", "workflow": "epic", "status": "done",
+                "kb": {"docs": [], "coverage": "matched", "bytes": 0},
+                "phases": [
+                    {"phase": "decompose", "attempt": 1, "status": "pass",
+                     "agent_tokens": 50,
+                     "started": "2026-08-08T10:00:00+00:00",
+                     "ended": "2026-08-08T10:01:00+00:00"}],
+                "escalations": [], "verification_source": "auto"})
+            write_arch("HER-900/subtasks/1", {
+                "id": "HER-900-s1", "workflow": "task", "status": "done",
+                "kb": {"docs": [], "coverage": "matched", "bytes": 0},
+                "phases": [
+                    {"phase": "implement", "attempt": 1, "status": "pass",
+                     "agent_tokens": 60,
+                     "started": "2026-08-08T10:02:00+00:00",
+                     "ended": "2026-08-08T10:03:00+00:00"}],
+                "escalations": [], "verification_source": "auto"})
+
+            both = find_manifests([td, arch])
+            assert len(both) == 9, f"Expected 7 active + 2 archived, got {len(both)}"
+            tags = {m["id"]: m["_subtask"] for m in both}
+            assert tags["HER-900"] is False, tags
+            assert tags["HER-900-s1"] is True, tags
+            assert tags["r3"] is True and tags["epic1"] is False, tags
+            # the archived epic's subtask rolls up under "epic", exactly as an active one
+            r2roots = report(both)
+            assert r2roots["runs"] == 9, r2roots["runs"]
+            assert r2roots["tokens"]["by_workflow"]["epic"]["tokens"] == 1200 + 110, \
+                r2roots["tokens"]["by_workflow"]["epic"]
+            # a missing root is skipped, not a crash
+            assert len(find_manifests([td, os.path.join(arch, "nope")])) == 7
 
         assert report([]) == {"runs": 0}, "Empty manifests should return {\"runs\": 0}"
     print("wf_metrics selftest OK")
@@ -249,14 +300,14 @@ def selftest():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--runs-dir", default=".claude/wf/runs")
+    ap.add_argument("--runs-dir", nargs="+", default=[".claude/wf/runs"])
     ap.add_argument("--token-budget", type=int, default=100000)
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return
-    manifests = find_manifests(args.runs_dir) if os.path.isdir(args.runs_dir) else []
+    manifests = find_manifests([d for d in args.runs_dir if os.path.isdir(d)])
     print(json.dumps(report(manifests, args.token_budget), indent=2))
 
 

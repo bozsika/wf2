@@ -9,9 +9,13 @@ If `.claude/wf/config.json` `spec_source` names an external source (e.g. an
 issue-tracker MCP), point the user there instead — this command is for projects
 without one.
 
-Turn `$ARGUMENTS` into a spec saved at `.claude/wf/specs/<YYYY-MM-DD>-<slug>.md`:
+Turn `$ARGUMENTS` into a spec saved at `.claude/wf/specs/<slug>.md` — `<slug>` is
+`<ticket-id>[-<ticket-id>...]` (joined by `-`) when the spec covers known ticket(s),
+else `<YYYY-MM-DD>-<short-slug>` from the title:
 
     # <title>
+
+    **Ticket:** <id>[, <id>...]   <- omit this line entirely when there is no ticket
 
     ## Issue
     <what is wrong or missing — observed, not interpreted>

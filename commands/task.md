@@ -21,7 +21,9 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 ## Setup
 
 1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
-2. `RUN` = `.claude/wf/runs/<YYYY-MM-DD>-<short-slug>` (today's date, slug from the spec subject). Create it; copy the spec file to `$RUN/spec.md`.
+2. `RUN` = `.claude/wf/runs/<slug>` — `<slug>` is the spec's `**Ticket:**` line (ids
+   joined by `-`, e.g. `HER-262-263-265-266`) when present, else `<YYYY-MM-DD>-<short-slug>`
+   from the spec subject (today's date). Create it; copy the spec file to `$RUN/spec.md`.
 3. Baseline the tree: `git status --porcelain > "$RUN/pre-run-tree.txt"`. A dirty tree is not a blocker, but paths already dirty here are not this run's work — the commit step excludes them and the report names them.
 4. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
 
@@ -85,6 +87,16 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 `MF phase-start --phase writeback`; dispatch:
 > Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`. Lessons (omit when you observed none): <lessons the orchestrator observed this run that the artifacts may not carry — one line each>.
 `MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
+
+**Archive** (config `archive_dir` set only — default unset, runs stay in `.claude/wf/runs/`):
+move the run's **written record** to `<archive_dir>/<slug>/` and delete what is left of
+`$RUN`. The record is `*.md` and `manifest.json` at every depth (an epic's `subtasks/<n>/`
+included, moved inside the parent — never archived individually); everything else is probe
+output, screenshots and host logs, regenerable and never part of the archive. If
+`<archive_dir>/<slug>/` already exists — a rework of the same ticket — suffix `-run2`,
+`-run3`, … and never overwrite. Then **rebind `$RUN` to the archived path** so the commit
+below stages it there. Only a `done` run is archived: `skipped` and `waiting_user` runs
+stay in `.claude/wf/runs/` where `/wf:resume <run-id>` can still find them.
 
 **Commit** (config `auto_commit` true only): stage exactly the files changed since run start — `git status --porcelain` now, minus the paths recorded in `$RUN/pre-run-tree.txt` — plus `$RUN` and the KB writeback, and commit once, subject derived from the spec title — follow the project's commit conventions. **Never `git add -A`**; name any excluded pre-dirty path in the report. With `auto_commit` false (default), everything stays uncommitted for the user.
 
