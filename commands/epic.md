@@ -26,11 +26,11 @@ It writes `$RUN/subtasks/<n>/spec.md` and `$RUN/graph.json`. Then:
 
 Repeat until no subtask is `pending`:
 
-- **Ready** = pending subtasks whose `deps` are all `done`.
+- **Ready** = pending subtasks whose `deps` are all `done`; dispatch the lowest-numbered ready subtask.
 - Each ready subtask `n` runs the `/wf:task` pipeline (phases 0–7 as defined there, **including the Setup tree baseline** — each subtask baselines `git status --porcelain` into its own run dir before implement, so a skipped predecessor's leftover dirt never rides into a later subtask's commit) with run dir `$RUN/subtasks/<n>` and its own manifest (`MF create --run-dir "$RUN/subtasks/<n>" --id <epic-id>-s<n> --workflow task --spec spec.md --loop-limit <loop_limit>`), with two epic overrides:
   - **Verify**: with epic `--user-verify`, subtasks never wait individually — skip the subtask verify phase entirely; the review verdict alone gates the loop. The single user verification happens once, at epic end.
   - **Writeback**: skipped per subtask; one epic-level writeback runs at the end.
-- **Parallelism**: only the read-only phases parallelize. Dispatch phases 0–2 (retrieve/research/plan) of all ready subtasks **in a single message** (parallel Task tool calls). Phases 3–6 (implement/review/verify) run **one subtask at a time** — they share one working tree, so concurrent subtasks would build and test half-finished states and review each other's `git diff`. Phase order within one subtask stays strict.
+- **No parallelism**: subtasks run **one at a time, end to end** — every phase of subtask `n` finishes before subtask `n+1` starts, and phase order within a subtask stays strict. Nothing here is batched, not even the read-only phases: every preceding subtask rewrites the tree that retrieve/research/plan read, so a digest or plan produced before its siblings land describes code that no longer exists by implement time — the implementer then either reconciles it (deviations, tokens) or, worse, follows it. Phases 3–6 additionally share one working tree, so concurrent subtasks would build and test half-finished states and review each other's `git diff`. Batching only ever bought wall-clock.
 - On subtask completion: `MF set-subtask --run-dir "$RUN" --n <n> --status done`. With config `auto_commit` true, commit the subtask's changes now (subject from its spec title, project commit conventions) — one commit per subtask keeps the epic bisectable; a later subtask's failure never entangles an earlier one's diff.
 - A subtask that ends `skipped` (loop exhaustion) or escalates (`PLAN-DEFECT`/`BLOCKED`): `set-subtask … --status skipped`, `MF add-escalation --run-dir "$RUN" --phase "subtask-<n>" --reason "<…>"` for escalations, then mark every transitive dependent `skipped` too. **The rest of the graph continues.** With config `no_stops` true, a non-security subtask escalation is instead auto-decided per `/wf:task`'s loop-gate rule (decide, record in the subtask's `escalation-answer.md`, continue) — only security stops, loop exhaustion, and real technical failure still skip a subtask and its dependents; every auto-decision lands in the epic report's own section.
 
@@ -40,7 +40,7 @@ Repeat until no subtask is `pending`:
 
 > Read and follow `$PROMPTS/verify-phase.md`. Scope: cross-subtask integration. Epic spec: `$RUN/spec.md`; subtask specs: `$RUN/subtasks/*/spec.md`. Verify commands: <config `verify_commands`>; tools: <config `phase_tools.verify`>. Output: `$RUN/integrate.md`.
 
-`MF phase-end` with its verdict. On `FAIL` → escalate (add-escalation + `set-status --status waiting_user --kind escalation`, tell the user, stop) — there is no epic-level retry loop.
+`MF phase-end` with its verdict. On `FAIL`: **one bounded retry** — cross-subtask defects surface here first, so one recovery attempt is cheaper than escalating a fixable epic. Dispatch an implement subagent scoped to the `integrate.md` findings and nothing else (`$PROMPTS/implement-phase.md`, spec: the findings), then re-dispatch integrate-verify with output `re-integrate.md`. A second `FAIL` → escalate (add-escalation + `set-status --status waiting_user --kind escalation`, tell the user, stop). On `BLOCKED` → escalate immediately, no retry.
 
 With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$RUN" --status waiting_user --kind verification --question "<what to check across the epic>"`, tell the user to answer via `/wf:resume <epic-id>`, **stop**. The user's answer is the verdict **for the epic**, not per subtask.
 
