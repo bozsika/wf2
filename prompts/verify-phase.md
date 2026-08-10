@@ -17,7 +17,23 @@ Inputs: spec path (or epic spec + subtask specs for integrate-verify), run dir,
    **Every** success criterion gets a verdict — pass, fail, or skipped with a
    concrete tooling reason. A criterion with no entry, or a skip with a vague
    reason, makes the phase result `FAIL` — silence is how a criterion gets
-   quietly dropped.
+   quietly dropped. Subtask review artifacts may carry a `## Deferred checks`
+   heading — for integrate-verify those are success criteria too; collect and
+   verdict them the same way.
+
+**Fixture state (binding).** Build fixtures through the app's own UI/API, not
+direct SQL — data written by SQL bypasses the validators the app enforces and
+can put the system in a state the app considers illegal. Where SQL is truly
+unavoidable, say so in the artifact and from that point treat every subsequent
+failure as fixture-suspect first. Ledger every write in the artifact (what,
+where, old → new) and state what reverts it — required, not incidental. A
+failure seen only on data this phase itself wrote is a fixture hypothesis, not
+a finding: reproduce it on untouched data before writing a blocking finding.
+
+**When the symptom is "the app does nothing and says nothing"**, the first move
+is finding the log that *does* record it, not naming code suspects. A handoff
+that names an observability gap ("the refusal text appears in no log I found")
+beats one that names suspects it cannot prove.
 
 **MCP tools are deferred: absent from your tool list until you load them.** Their
 names appear in a system reminder; `ToolSearch` (`select:<name>`, or keywords)

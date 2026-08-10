@@ -23,7 +23,15 @@ parts as reviewed unless the delta plausibly disturbs them. Do not re-run the
 build or the full test suite — the verify phase runs `verify_commands` right
 after you and repeats both. Checks that are yours alone still apply to the delta,
 in particular check 5: whether the new tests fail when the behaviour breaks is
-something verify never asks.
+something verify never asks. Narrowing to the delta never means trusting it:
+an attempt's own fix can introduce a fresh defect, and "did this attempt
+introduce anything new" is half the job — cleared ground stays cleared, new
+ground does not.
+
+A check you cannot run here (no tooling in this phase) is deferred, not
+dropped: list it under a `## Deferred checks` heading in the artifact so the
+verify / integrate-verify phase can collect it. An unmarked deferral is a
+silently dropped criterion.
 
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
 findings.
