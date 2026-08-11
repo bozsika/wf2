@@ -129,7 +129,9 @@ def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
                 scored.append({"path": norm(fp), "score": s, "path_hit": path_hit,
                                "description": meta.get("description", ""),
                                "bytes": os.path.getsize(fp)})
-    scored.sort(key=lambda d: (-d["score"], d["path"]))
+    # Ties break by ascending size, not path: path-alphabetical made directory
+    # names decide (failure-modes/ always lost to conventions/ in a score tie).
+    scored.sort(key=lambda d: (-d["score"], d["bytes"], d["path"]))
     docs = scored[:top_n]
     # Surfaced, not silent: a hot area can match more docs than top_n; the caller
     # should know the cut happened rather than believe coverage was complete.
@@ -198,13 +200,14 @@ def selftest():
             f.write(doc2)
         with open(os.path.join(td, "failure-modes", "a.md"), "w", encoding="utf-8") as f:
             f.write(doc3)
-        # Test score-desc: all have score 2 now, verify path-asc sort
+        # Test score-desc: all have score 2 now, verify bytes-asc tie-break --
+        # z.md and a.md are identical in size and smaller than auth.md, so the
+        # order must be (a, z, auth): bytes first, path only as a final tie.
         r = retrieve(td, "session token", [])
         assert len(r["docs"]) == 3
         assert r["docs"][0]["score"] == 2
-        # Among score 2, path should be sorted ascending (a < auth < z)
-        paths = [r["docs"][i]["path"] for i in range(3)]
-        assert paths == sorted(paths)
+        names = [os.path.basename(d["path"]) for d in r["docs"]]
+        assert names == ["a.md", "z.md", "auth.md"], names
         # Test top-n cap: add more docs and cap at top_n=2
         for i in range(10):
             with open(os.path.join(td, "failure-modes", f"doc{i}.md"), "w", encoding="utf-8") as f:
