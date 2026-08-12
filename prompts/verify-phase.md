@@ -6,7 +6,15 @@ epic integrate-verify.
 
 Inputs: spec path (or epic spec + subtask specs for integrate-verify), run dir,
 `verify_commands`, `phase_tools.verify` tool list, output file name
-(`verify.md`, or `integrate.md` for integrate-verify).
+(`verify.md`, or `integrate.md` for integrate-verify), attempt number.
+
+**On attempt > 1, delta-verify.** Read the prior artifact first. Rerun every
+`verify_commands` entry — exit codes are cheap and the tree changed. But re-drive
+tooling (UI, probes) only for criteria that failed last attempt plus criteria the
+fix plausibly disturbs; carry the prior artifact's other passing verdicts forward,
+marked `pass (carried from attempt <n>)`. Cleared ground stays cleared, new ground
+does not — "did the fix disturb this" is a judgment you make per criterion, not a
+reason to re-drive everything.
 
 1. Run every entry in `verify_commands`; capture exit codes.
 2. Use the listed project tools to exercise the expected behaviour from the spec's

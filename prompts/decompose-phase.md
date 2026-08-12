@@ -15,7 +15,12 @@ Inputs: epic spec path, epic run dir, KB doc paths.
    otherwise the later one plans against code the earlier one has already changed.
 4. Prefer few, coarse subtasks over many thin ones; every subtask must be
    verifiable on its own.
-5. Write `<run-dir>/graph.json`:
+5. When a success criterion needs runtime state that does not yet exist (a
+   document chain, seeded data), emit an explicit fixture-building subtask
+   dep-ordered before its consumers. A verify leg that has to build its own
+   fixtures is a subtask that migrated downstream — it gets re-planned at every
+   stop along the way.
+6. Write `<run-dir>/graph.json`:
    {"subtasks": [{"n": 1, "title": "…", "spec": "subtasks/1/spec.md", "deps": []}]}
 
 Return (≤300 tokens): subtask count + one line per subtask: n, title, deps.

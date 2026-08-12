@@ -56,12 +56,20 @@ The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end -
 
 **Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: rerun the script with `--phase implement` and again with `--phase review` (same `--top-n 20`), intersect each result with your selected set, and hand each phase its own slice. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
 
+## Phase 2.5 — Probe (only when the plan returned `PROBES`)
+
+`MF phase-start --phase probe`; dispatch a subagent (`phase_agents.probe`, default `wf-cheap`):
+
+> Answer these questions empirically — run commands, read output. No source edits, no data writes. Questions: <the `PROBES` lines>. Write `$RUN/probes.md`: each question, the evidence (command + output), the answer.
+
+`MF phase-end --phase probe --status pass --agent-tokens <n> --artifact probes.md`. `BLOCKED` → escalate per the loop gate.
+
 ## Phases 3–6 — the loop (attempt A = 1 … loop_limit)
 
 The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun inside it.
 
 **3 Implement** — `MF phase-start --phase implement --attempt A`; dispatch:
-> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths>. Tools: <config `phase_tools.implement`>. Attempt: A. Prior findings (A > 1): `$RUN/review-<A-1>.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
+> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths>. Tools: <config `phase_tools.implement`>. Probes: `$RUN/probes.md` (if phase 2.5 ran). Attempt: A. Prior findings (A > 1): `$RUN/review-<A-1>.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
 `MF phase-end` with the returned status and tokens: `DONE` → `--status pass`; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
@@ -72,7 +80,7 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 
 **5 Verify** —
 - With `--user-verify`: skip all automation. `MF set-status --run-dir "$RUN" --status waiting_user --kind verification --question "<what the user should check>" --context "<run-id>"`. Tell the user what to test and to answer via `/wf:resume <run-id>`. **Stop here.** The user's answer is the verdict.
-- Otherwise: `MF phase-start --phase verify --attempt A`. Truncate the log once (`: > "$RUN/verify.log"`), then run each `verify_commands` entry via Bash as `<cmd> >> "$RUN/verify.log" 2>&1`; the exit codes decide pass/fail — do not read the log. If `phase_tools.verify` is non-empty, dispatch a subagent with `$PROMPTS/verify-phase.md` (it writes `$RUN/verify.md`) instead of running commands yourself. `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto`. A `BLOCKED` return escalates per the loop gate — verify is where "no tooling here can answer this" surfaces, and re-looping cannot conjure the tooling.
+- Otherwise: `MF phase-start --phase verify --attempt A`. Truncate the log once (`: > "$RUN/verify.log"`), then run each `verify_commands` entry via Bash as `<cmd> >> "$RUN/verify.log" 2>&1`; the exit codes decide pass/fail — do not read the log. If `phase_tools.verify` is non-empty, dispatch a subagent with `$PROMPTS/verify-phase.md` (it writes `$RUN/verify.md`) instead of running commands yourself — pass Attempt: A; the prior `$RUN/verify.md` is its delta baseline on A > 1. `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto`. A `BLOCKED` return escalates per the loop gate — verify is where "no tooling here can answer this" surfaces, and re-looping cannot conjure the tooling.
 
 **6 Loop gate (you, the orchestrator)** —
 - Review `PASS` **and** verify pass → Phase 7.

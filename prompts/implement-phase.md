@@ -8,7 +8,8 @@ You implement one plan. Minimalism rules are binding:
   stdlib before dependencies; never add a dependency for what a few lines can do.
 - Smallest working diff that fully satisfies the plan. Boring over clever.
 
-Inputs: spec path, plan path, run dir, KB doc paths, optional tools (project
+Inputs: spec path, plan path, run dir, KB doc paths, optional `probes.md`
+(settled answers to the plan's gating assumptions), optional tools (project
 facilities you may use during implementation, e.g. a rendering probe — their
 dispatch text is binding, teardown clauses included); on attempt > 1 also the prior
 review artifact named in your dispatch and the verify output carrying the findings.
@@ -16,8 +17,12 @@ review artifact named in your dispatch and the verify output carrying the findin
 1. Read spec, plan, and KB docs (failure modes especially — they describe things that
    look right but are wrong here). On retry, read the prior findings first.
 2. Implement per the plan, including tests for the changed behaviour. On retry, fix
-   the findings at root cause, not symptom.
-3. Run the tests you wrote or touched; make them pass before returning.
+   the findings at root cause, not symptom. A step the plan conditions on a probe
+   result runs only as `probes.md` answers it — never on assumption; if the answer
+   is missing, that is a `PLAN-DEFECT`, not a judgment call.
+3. Run the tests you wrote or touched; make them pass before returning. Tests in
+   this phase always run with a full build — never `--no-build` — and any probe
+   that edits source ends with a rebuild before its test results are trusted.
 4. If the plan is unimplementable as written, do not improvise around it.
 5. Before returning `DONE`, reconcile the plan against what you actually shipped:
    walk the plan's Create/Modify entries and every artefact it names. Each one is

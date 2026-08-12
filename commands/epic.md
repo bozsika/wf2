@@ -40,6 +40,8 @@ Repeat until no subtask is `pending`:
 
 > Read and follow `$PROMPTS/verify-phase.md`. Scope: cross-subtask integration. Epic spec: `$RUN/spec.md`; subtask specs: `$RUN/subtasks/*/spec.md`. Verify commands: <config `verify_commands`>; tools: <config `phase_tools.verify`>. Output: `$RUN/integrate.md`.
 
+**Skip the command sweep when it is provably redundant**: the last subtask's verify phase actually ran the full `verify_commands`, passed, and `git status --porcelain` shows no tree change since (auto_commit moves HEAD, not the tree — compare content, not commits). Then the dispatch says so and integrate-verify does only the cross-subtask seam analysis (the prompt's step 3). With epic `--user-verify` the subtask verifies were skipped, so the sweep always runs.
+
 `MF phase-end` with its verdict. On `FAIL`: **one bounded retry** — cross-subtask defects surface here first, so one recovery attempt is cheaper than escalating a fixable epic. Dispatch an implement subagent scoped to the `integrate.md` findings and nothing else (`$PROMPTS/implement-phase.md`, spec: the findings), then re-dispatch integrate-verify with output `re-integrate.md`. A second `FAIL` → escalate (add-escalation + `set-status --status waiting_user --kind escalation`, tell the user, stop). On `BLOCKED` → escalate immediately, no retry.
 
 With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$RUN" --status waiting_user --kind verification --question "<what to check across the epic>"`, tell the user to answer via `/wf:resume <epic-id>`, **stop**. The user's answer is the verdict **for the epic**, not per subtask.
