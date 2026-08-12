@@ -29,6 +29,12 @@ reason to re-drive everything.
    heading — for integrate-verify those are success criteria too; collect and
    verdict them the same way.
 
+**Dataset precheck (binding).** Before driving the UI for any criterion, confirm
+the current dataset can actually produce the state the drive needs — usually one
+read-only query or count. When it cannot, do not attempt the drive: return the
+missing precondition precisely (which table, which rows) as the failure, so the
+next attempt seeds it instead of rediscovering it through the browser.
+
 **Fixture state (binding).** Build fixtures through the app's own UI/API, not
 direct SQL — data written by SQL bypasses the validators the app enforces and
 can put the system in a state the app considers illegal. Where SQL is truly

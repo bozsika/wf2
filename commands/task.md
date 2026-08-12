@@ -32,7 +32,7 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --top-n 20`
 The score ranks candidates; **you** pick which are relevant, by each doc's `description`
 against the spec (descriptions are routing metadata — reading them is not reading KB bodies).
-Selection rules: a `path_hit: true` doc is never dropped; when unsure, keep; target ≤8 docs.
+Selection rules: `path_hit: true` docs are dropped last, and only to hold the target; when unsure, keep; target ≤8 docs. Every dropped path_hit doc is named in the report — a silent drop is how a failure-mode doc goes missing from the one run that needed it.
 Then `MF set-kb --run-dir "$RUN" --docs <selected paths…> --coverage <coverage> --bytes <sum of selected bytes>`.
 
 ## Phase 1 — Research (conditional)
@@ -52,24 +52,16 @@ Run only when coverage is `none` and the task is non-trivial, or the spec flags 
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
-**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list> --top-n 20` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Select from the new candidates by description under the same rules (`path_hit` never dropped, unsure = keep, whole set still targets ≤8). Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths> --bytes <new bytes>`. The manifest records the **full selected** list.
+**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list> --top-n 20` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Select from the new candidates by description under the same rules (`path_hit` dropped last and named in the report when dropped, unsure = keep, whole set still targets ≤8). Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths> --bytes <new bytes>`. The manifest records the **full selected** list.
 
 **Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: rerun the script with `--phase implement` and again with `--phase review` (same `--top-n 20`), intersect each result with your selected set, and hand each phase its own slice. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
-
-## Phase 2.5 — Probe (only when the plan returned `PROBES`)
-
-`MF phase-start --phase probe`; dispatch a subagent (`phase_agents.probe`, default `wf-cheap`):
-
-> Answer these questions empirically — run commands, read output. No source edits, no data writes. Questions: <the `PROBES` lines>. Write `$RUN/probes.md`: each question, the evidence (command + output), the answer.
-
-`MF phase-end --phase probe --status pass --agent-tokens <n> --artifact probes.md`. `BLOCKED` → escalate per the loop gate.
 
 ## Phases 3–6 — the loop (attempt A = 1 … loop_limit)
 
 The loop is 3→4→5→6 only. Retrieval, research, and planning never rerun inside it.
 
 **3 Implement** — `MF phase-start --phase implement --attempt A`; dispatch:
-> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths>. Tools: <config `phase_tools.implement`>. Probes: `$RUN/probes.md` (if phase 2.5 ran). Attempt: A. Prior findings (A > 1): `$RUN/review-<A-1>.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
+> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths>. Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Prior findings (A > 1): `$RUN/review-<A-1>.md`, plus `$RUN/verify.log` or `$RUN/verify.md` (whichever exists).
 `MF phase-end` with the returned status and tokens: `DONE` → `--status pass`; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:

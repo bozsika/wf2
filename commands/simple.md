@@ -11,7 +11,7 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
 1. **Setup**: config defaults as `/wf:task`, including `KB` = resolved `kb_dir`. `RUN` naming follows the same ticket-or-date-slug rule as `/wf:task` Setup step 2.
    If the argument is a file, copy it to `$RUN/spec.md`; otherwise write the free
    text there. `MF create --run-dir "$RUN" --id <run-id> --workflow simple --spec spec.md` (add `--user-verify` if flagged).
-2. **Retrieve** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <files, if the task names any> --top-n 20`; pick the relevant docs by `description` (never drop a `path_hit: true` doc; unsure = keep; target ≤8), record the selection with `MF set-kb …`. Read the selected docs; respect the failure modes.
+2. **Retrieve** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <files, if the task names any> --top-n 20`; pick the relevant docs by `description` (`path_hit: true` docs dropped last and named in the report when dropped; unsure = keep; target ≤8), record the selection with `MF set-kb …`. Read the selected docs; respect the failure modes.
 3. **Do**: `MF phase-start --phase do`. Make the change. Minimalism rules bind:
    only what the task requires; reuse existing helpers; stdlib before dependencies;
    smallest working diff; nothing speculative. Add or adjust a test when behaviour
