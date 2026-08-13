@@ -29,6 +29,11 @@ project `plan_topics` (extra required sections).
      a success criterion can only be verified by driving the UI, name the data
      state the drive needs (rows that make the action reachable, a fixture the
      scenario consumes) so it is checked cheaply before anyone drives.
+
+   A probe is answerable by a command that reads state — a grep, a query, a
+   log scan. If answering it would require booting the app or driving a
+   browser, it is not a probe: it is a verify criterion. Record it in
+   **Edge cases** and leave it to the verify phase.
 6. A success criterion quantified over surfaces ("every X", "minden ilyen…",
    "all places that…") is scoped by a code sweep, never by the spec's own list:
    enumerate the candidates from the repo (grep the member type, the interface,

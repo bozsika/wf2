@@ -31,7 +31,11 @@ ground does not.
 A check you cannot run here (no tooling in this phase) is deferred, not
 dropped: list it under a `## Deferred checks` heading in the artifact so the
 verify / integrate-verify phase can collect it. An unmarked deferral is a
-silently dropped criterion.
+silently dropped criterion. Deferred checks are addressed to the verify phase
+alone — never word one as "blocking" or as a task for implement. A retrying
+implement agent reads this artifact as its findings list; anything phrased as
+blocking gets executed at implement cost, duplicating the verify phase that
+runs anyway.
 
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
 findings.
