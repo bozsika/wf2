@@ -38,7 +38,9 @@ blocking gets executed at implement cost, duplicating the verify phase that
 runs anyway.
 
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
-findings.
+findings. Tag each finding with the KB doc path(s) it rests on — from the docs
+you were given only — or `none`; the retrying implementer reads these to know
+which docs matter to the fix.
 
 Return (≤300 tokens): `PASS`, or `FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,
@@ -46,3 +48,8 @@ not the implementation — that escalates instead of looping. Or
 `BLOCKED: <question>` when a finding needs the user's decision rather than
 another implement attempt (a concrete security exposure is the canonical case —
 a retry must not decide auth schemes or permission boundaries silently).
+
+A `FAIL` return ends with one extra line — `KB: <doc paths the fix needs, or
+none>` — the union of the finding tags, docs from your given set only. The
+orchestrator narrows the retry dispatches to exactly this list, so an omitted
+path means the retry works without that doc.
