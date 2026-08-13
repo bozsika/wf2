@@ -29,14 +29,26 @@ reason to re-drive everything.
    heading — for integrate-verify those are success criteria too; collect and
    verdict them the same way.
 
+**Cheapest tier first (binding).** A criterion answerable without a browser —
+a model/config dump, a headless command, a read-only query — is answered there,
+and the artifact names the tier that answered it. The browser is reserved for
+what only a rendered app can show: live behaviour, user-visible flow, editor
+state. Driving the UI to read a fact a dump already carries is this phase's
+main cost multiplier.
+
 **Dataset precheck (binding).** Before driving the UI for any criterion, confirm
 the current dataset can actually produce the state the drive needs — usually one
 read-only query or count. When it cannot, do not attempt the drive: return the
 missing precondition precisely (which table, which rows) as the failure, so the
 next attempt seeds it instead of rediscovering it through the browser.
 
-**Fixture state (binding).** Build fixtures through the app's own UI/API, not
-direct SQL — data written by SQL bypasses the validators the app enforces and
+**Fixture state (binding).** Reach for the project's seeded fixtures first —
+data a seeder already guarantees costs nothing to build and nothing to ledger.
+Build a fixture yourself only when no seeder provides it, or when the create
+flow itself is the criterion under test. Fixture data this phase had to build
+that a seeder could have provided is writeback material: name it in the
+artifact so the seeder grows. What you do build, build through the app's own
+UI/API, not direct SQL — data written by SQL bypasses the validators the app enforces and
 can put the system in a state the app considers illegal. Where SQL is truly
 unavoidable, say so in the artifact and from that point treat every subsequent
 failure as fixture-suspect first. Ledger every write in the artifact (what,

@@ -24,6 +24,11 @@ review artifact named in your dispatch and the verify output carrying the findin
 3. Implement per the plan, including tests for the changed behaviour. On retry, fix
    the findings at root cause, not symptom. A step the plan conditions on a probe
    result runs only as `probes.md` answers it — never on assumption.
+   On any later attempt — loop retry or post-re-plan — the prior attempt's diff
+   is already in the tree and is the starting point: extend and correct it,
+   rewrite only what the findings or the new plan explicitly discard. Settled
+   probe answers stay settled; open `probes.md` with a line saying what carries
+   forward.
 4. Run the tests you wrote or touched; make them pass before returning. Tests in
    this phase always run with a full build — never `--no-build` — and any probe
    that edits source ends with a rebuild before its test results are trusted.

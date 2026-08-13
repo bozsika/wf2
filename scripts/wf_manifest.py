@@ -6,11 +6,33 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 
 MANIFEST = "manifest.json"
+
+
+def wf_version():
+    """This checkout's short sha, suffixed `-dirty` when it carries uncommitted edits.
+
+    A phase executes whatever the plugin's working tree holds at dispatch time, not what
+    was committed, so a run that does not stamp its own version cannot afterwards be told
+    from one that ran different prompts -- and a mid-run edit leaves no trace at all."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def git(*args):
+        return subprocess.run(("git",) + args, cwd=root, capture_output=True,
+                              text=True, timeout=15)
+
+    try:
+        head = git("rev-parse", "--short", "HEAD")
+        if head.returncode != 0:
+            return "unknown"
+        return head.stdout.strip() + ("-dirty" if git("status", "--porcelain").stdout.strip() else "")
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def norm(p):
@@ -41,6 +63,7 @@ def cmd_create(a):
     save(a.run_dir, {
         "id": a.id, "workflow": a.workflow, "status": "running", "spec": norm(a.spec),
         "loop_limit": a.loop_limit, "flags": {"user_verify": a.user_verify},
+        "wf": wf_version(),
         "kb": {"docs": [], "coverage": None, "bytes": 0},
         "phases": [], "waiting": None, "escalations": [], "verification_source": None,
     })
@@ -48,8 +71,14 @@ def cmd_create(a):
 
 def cmd_phase_start(a):
     m = load(a.run_dir)
-    m["phases"].append({"phase": a.phase, "attempt": a.attempt, "status": "running",
-                        "agent_tokens": None, "artifact": None, "started": now(), "ended": None})
+    rec = {"phase": a.phase, "attempt": a.attempt, "status": "running",
+           "agent_tokens": None, "artifact": None, "started": now(), "ended": None}
+    # Only a deviation is worth recording: the run-level version already answers the common
+    # case, and stamping every phase with the same string buries the one that differs.
+    version = wf_version()
+    if version != m.get("wf"):
+        rec["wf"] = version
+    m["phases"].append(rec)
     save(a.run_dir, m)
 
 
@@ -145,12 +174,25 @@ def selftest():
         main(["create", "--run-dir", run, "--id", "r1", "--workflow", "task", "--spec", "spec.md"])
         m = load(run)
         assert m["status"] == "running" and m["loop_limit"] == 3 and m["flags"]["user_verify"] is False
+        assert m["wf"], "the run must stamp the plugin version it ran"
         main(["phase-start", "--run-dir", run, "--phase", "implement", "--attempt", "1"])
         main(["phase-end", "--run-dir", run, "--phase", "implement", "--attempt", "1",
               "--status", "pass", "--agent-tokens", "41200", "--artifact", "diff"])
         m = load(run)
         assert m["phases"][0]["status"] == "pass" and m["phases"][0]["agent_tokens"] == 41200
         assert m["phases"][0]["started"] and m["phases"][0]["ended"]
+        assert "wf" not in m["phases"][0], "a phase matching the run's version adds no noise"
+
+        # A plugin edited mid-run: the phase that ran the changed prompts is the one stamped.
+        global wf_version
+        original_wf_version = wf_version
+        wf_version = lambda: "deadbee-dirty"  # noqa: E731
+        try:
+            main(["phase-start", "--run-dir", run, "--phase", "review", "--attempt", "1"])
+        finally:
+            wf_version = original_wf_version
+        assert load(run)["phases"][1]["wf"] == "deadbee-dirty", \
+            "a phase running a different plugin version must record it"
         main(["set-kb", "--run-dir", run, "--docs", "kb/failure-modes/a.md",
               "--coverage", "matched", "--bytes", "900"])
         main(["set-kb", "--run-dir", run, "--docs", "kb/failure-modes/a.md", "kb/conventions/b.md",

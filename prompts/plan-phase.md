@@ -29,6 +29,26 @@ project `plan_topics` (extra required sections).
      a success criterion can only be verified by driving the UI, name the data
      state the drive needs (rows that make the action reachable, a fixture the
      scenario consumes) so it is checked cheaply before anyone drives.
+6. A success criterion quantified over surfaces ("every X", "minden ilyen…",
+   "all places that…") is scoped by a code sweep, never by the spec's own list:
+   enumerate the candidates from the repo (grep the member type, the interface,
+   the attribute — whatever defines membership) and dispose of every candidate
+   in the plan, in or out, each with a reason. The spec's enumeration seeds the
+   sweep, it is never the list — a plan scoped to the surfaces the ticket
+   happens to name is the canonical under-scoping defect, and review catching
+   it costs a full re-plan cycle.
+7. **Walk every state contract before you hand it over.** A contract that derives
+   a value from mutable state — a scope key, an identity, a coherence rule, a
+   uniqueness slot — is written out in **Edge cases** as a table over the
+   transitions that state can undergo: set, *changed*, *cleared*, and the
+   steady state of a row nobody has touched. Give each row the value the
+   contract yields and the outcome that follows. A transition you cannot fill
+   in is the defect, found for the price of a table; the same defect found by
+   review costs the implement pass that preceded it, and a contract quoted by
+   later subtasks propagates it before anyone looks. Where the contract has a
+   premise about how the system behaves without it ("only a deliberate X is
+   affected"), that premise is a probe under rule 5, never an assertion — state
+   what would have to be true and how to check it.
 
 Return (≤300 tokens): `PLANNED`, the plan path, and the complete list of files to
 be created or modified (this list drives a KB retrieval rerun — omit nothing);

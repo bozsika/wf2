@@ -87,6 +87,13 @@ def report(manifests, token_budget=100000):
     esc = [m for m in manifests if m.get("escalations")]
     esc_tokens = sum(toks(m) for m in esc)
 
+    # A run whose prompts were uncommitted, or edited between phases, is not reproducible:
+    # its results cannot be attributed to any version of the system.
+    dirty = [m.get("id") for m in manifests if str(m.get("wf", "")).endswith("-dirty")
+             or any(str(p.get("wf", "")).endswith("-dirty") for p in m.get("phases", []))]
+    drifted = [m.get("id") for m in manifests
+               if any("wf" in p for p in m.get("phases", []))]
+
     total = retry_spend + first_spend
     return {
         "runs": n,
@@ -113,6 +120,11 @@ def report(manifests, token_budget=100000):
             "avg_bytes_per_run": round(sum(
                 (m.get("kb") or {}).get("bytes", 0) for m in manifests) / n),
         },
+        "provenance": {
+            "unstamped_runs": sum(1 for m in manifests if not m.get("wf")),
+            "dirty_plugin_runs": sorted(set(dirty)),
+            "mid_run_plugin_change": sorted(set(drifted)),
+        },
         "budget_violations": violations,
         "wall_clock": {
             "avg_run_s": round(sum(wall_run) / len(wall_run)) if wall_run else None,
@@ -132,7 +144,7 @@ def selftest():
                 json.dump(m, f)
 
         write_manifest("r1", {
-            "id": "r1", "workflow": "task", "status": "done",
+            "id": "r1", "workflow": "task", "status": "done", "wf": "abc1234",
             "kb": {"docs": ["a"], "coverage": "matched", "bytes": 1000},
             "phases": [
                 {"phase": "implement", "attempt": 1, "status": "pass",
@@ -142,14 +154,15 @@ def selftest():
         # 20-min gap between phases (a waiting_user stretch): run wall-clock must
         # sum phase durations (600+600=1200), not span min..max (2400)
         write_manifest("r2", {
-            "id": "r2", "workflow": "task", "status": "skipped",
+            "id": "r2", "workflow": "task", "status": "skipped", "wf": "abc1234",
             "kb": {"docs": [], "coverage": "none", "bytes": 0},
             "phases": [
                 {"phase": "research", "attempt": 1, "status": "pass",
                  "agent_tokens": 200000,
                  "started": "2026-08-07T10:00:00+00:00", "ended": "2026-08-07T10:10:00+00:00"},
+                # the plugin was edited, and left uncommitted, between the two phases
                 {"phase": "implement", "attempt": 2, "status": "fail",
-                 "agent_tokens": 3000,
+                 "agent_tokens": 3000, "wf": "def5678-dirty",
                  "started": "2026-08-07T10:30:00+00:00", "ended": "2026-08-07T10:40:00+00:00"}],
             "escalations": [{"phase": "review", "reason": "plan wrong"}],
             "verification_source": "user"})
@@ -233,6 +246,12 @@ def selftest():
 
         assert r["budget_violations"] == [
             {"run": "r2", "phase": "research", "attempt": 1, "tokens": 200000}], r["budget_violations"]
+
+        assert r["provenance"] == {
+            "unstamped_runs": 5,
+            "dirty_plugin_runs": ["r2"],
+            "mid_run_plugin_change": ["r2"],
+        }, r["provenance"]
 
         # avg_run_s sums phase durations: r1 300, r2 1200 (gap excluded), r3 300,
         # r4 300, r6 600, epic1 120; r5 has no valid duration -> excluded

@@ -102,4 +102,4 @@ stay in `.claude/wf/runs/` where `/wf:resume <run-id>` can still find them.
 
 ## Report
 
-Outcome, run dir, attempts used, KB docs written/rejected, and — unless auto-committed — a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3). When config `spec_source` names an issue tracker, remind the user (or do it if they've standing-authorized it) to transition the source ticket.
+Outcome, run dir, attempts used, KB docs written/rejected, the plugin version from `manifest.json`'s `wf` field when it ends `-dirty` or when any phase record carries its own `wf` (the plugin was edited mid-run, and the phases either side of it did not run the same system), and — unless auto-committed — a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3). When config `spec_source` names an issue tracker, remind the user (or do it if they've standing-authorized it) to transition the source ticket.
