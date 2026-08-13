@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Deterministic git working-tree operations for workflow runs: baseline
+snapshot, changed-since-baseline set difference, content-only tree hash, and
+staging. These were model-side set arithmetic in the orchestrator prompts --
+exactly the mechanical steps a model fumbles silently. Run from the repo root.
+Python 3 stdlib only. JSON on stdout."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+BASELINE = "pre-run-tree.txt"
+
+
+def git(*args, env=None):
+    # quotePath=false: git otherwise octal-escapes non-ASCII paths and quotes
+    # them, which breaks path-set comparison against the baseline file.
+    r = subprocess.run(("git", "-c", "core.quotePath=false") + args,
+                       capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise SystemExit("git %s failed: %s" % (args[0], r.stderr.strip()))
+    return r.stdout
+
+
+def status_text():
+    # -uall lists untracked files individually instead of collapsing to `dir/`,
+    # so the changed list is usable as retrieval --paths input.
+    return git("status", "--porcelain", "-uall")
+
+
+def paths_of(lines, both_sides=False):
+    """Paths from porcelain v1 lines; rename lines carry `old -> new`."""
+    out = []
+    for line in lines:
+        if not line.strip():
+            continue
+        p = line[3:]
+        if " -> " in p:
+            old, new = p.split(" -> ", 1)
+            out.extend([old, new] if both_sides else [new])
+        else:
+            out.append(p)
+    return out
+
+
+def write_baseline(run_dir):
+    text = status_text()  # captured before the baseline file itself exists
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, BASELINE), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def compute_changed(run_dir):
+    base_lines = []
+    bp = os.path.join(run_dir, BASELINE)
+    if os.path.exists(bp):
+        with open(bp, encoding="utf-8") as f:
+            base_lines = f.read().splitlines()
+    base = set(paths_of(base_lines, both_sides=True))
+
+    def pre_dirty(p):
+        # A baseline written without -uall collapses an untracked dir to
+        # `dir/`; files under it are still pre-run dirt, not this run's work.
+        return p in base or any(b.endswith("/") and p.startswith(b) for b in base)
+
+    # The run dir's own bookkeeping (manifest, spec, logs) is neither this
+    # run's code change nor pre-run dirt -- staging covers it via --extra.
+    rel_run = os.path.relpath(run_dir).replace("\\", "/") + "/"
+    cur = [p for p in paths_of(status_text().splitlines())
+           if not p.startswith(rel_run)]
+    return {"changed": [p for p in cur if not pre_dirty(p)],
+            "pre_dirty": [p for p in cur if pre_dirty(p)]}
+
+
+def cmd_baseline(a):
+    write_baseline(a.run_dir)
+
+
+def cmd_changed(a):
+    print(json.dumps(compute_changed(a.run_dir), indent=2))
+
+
+def cmd_tree_hash(a):
+    """Content hash of the working tree via a throwaway index: stable across a
+    commit (HEAD moves, the materialized tree does not), which is exactly the
+    'compare content, not commits' check the epic skip rule needs."""
+    fd, tmp = tempfile.mkstemp(prefix="wfidx")
+    os.close(fd)
+    os.unlink(tmp)  # git refuses a zero-byte index file; absent is fine
+    env = dict(os.environ, GIT_INDEX_FILE=tmp)
+    try:
+        git("add", "-A", env=env)  # empty index + add -A = full worktree snapshot
+        print(git("write-tree", env=env).strip())
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def cmd_stage(a):
+    d = compute_changed(a.run_dir)
+    to_add = d["changed"] + list(a.extra)
+    if to_add:
+        git("add", "-A", "--", *to_add)
+    print(json.dumps({"staged": d["changed"], "extras": a.extra,
+                      "pre_dirty_skipped": d["pre_dirty"]}, indent=2))
+
+
+def selftest():
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            os.chdir(td)
+            subprocess.run(["git", "init", "-q"], check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "config", "user.name", "t"], check=True)
+            with open("tracked.txt", "w") as f:
+                f.write("v1\n")
+            subprocess.run(["git", "add", "-A"], check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], check=True)
+
+            # Pre-run dirt: one modified tracked file, one untracked file.
+            with open("tracked.txt", "w") as f:
+                f.write("v2\n")
+            with open("predirty.txt", "w") as f:
+                f.write("x\n")
+            run = os.path.join(td, "run1")
+            write_baseline(run)
+
+            # Run-time changes: a new file, plus a file under a dir the
+            # baseline recorded collapsed (old-format baseline compat).
+            with open(os.path.join(run, BASELINE), "a") as f:
+                f.write("?? newdir/\n")
+            os.makedirs("newdir")
+            with open(os.path.join("newdir", "under.txt"), "w") as f:
+                f.write("x\n")
+            with open("runfile.txt", "w") as f:
+                f.write("x\n")
+            d = compute_changed(run)
+            assert d["changed"] == ["runfile.txt"], d
+            assert sorted(d["pre_dirty"]) == ["newdir/under.txt", "predirty.txt",
+                                              "tracked.txt"], d
+
+            # Rename detection: both sides of `old -> new` count as baseline paths.
+            assert paths_of(["R  a.txt -> b.txt"], both_sides=True) == ["a.txt", "b.txt"]
+            assert paths_of(["R  a.txt -> b.txt"]) == ["b.txt"]
+
+            # tree-hash: stable across a commit, changed by a content edit.
+            import io
+            import contextlib
+
+            def th():
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cmd_tree_hash(None)
+                return buf.getvalue().strip()
+
+            h1 = th()
+            subprocess.run(["git", "add", "-A"], check=True)
+            subprocess.run(["git", "commit", "-qm", "mid"], check=True)
+            assert th() == h1, "a commit moves HEAD, not content"
+            with open("runfile.txt", "w") as f:
+                f.write("y\n")
+            assert th() != h1, "a content edit must change the hash"
+
+            # stage: run-changed file staged, pre-dirty file left alone.
+            subprocess.run(["git", "reset", "-q"], check=True)
+            with open("predirty2.txt", "w") as f:
+                f.write("x\n")
+            run2 = os.path.join(td, "run2")
+            write_baseline(run2)
+            with open("runfile2.txt", "w") as f:
+                f.write("x\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                main(["stage", "--run-dir", run2])
+            staged = git("diff", "--cached", "--name-only").split()
+            assert "runfile2.txt" in staged and "predirty2.txt" not in staged, staged
+            assert json.loads(buf.getvalue())["pre_dirty_skipped"], "skips are reported"
+
+            # stage with nothing changed and no extras must not invoke `git add --`.
+            subprocess.run(["git", "reset", "-q"], check=True)
+            run3 = os.path.join(td, "run3")
+            write_baseline(run3)
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["stage", "--run-dir", run3])
+        finally:
+            os.chdir(cwd)
+    print("wf_tree selftest OK")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--selftest"]:
+        selftest()
+        return
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("baseline", help="snapshot git status into <run-dir>/%s" % BASELINE)
+    p.add_argument("--run-dir", required=True)
+    p.set_defaults(func=cmd_baseline)
+
+    p = sub.add_parser("changed", help="paths changed since the baseline, pre-dirty split out")
+    p.add_argument("--run-dir", required=True)
+    p.set_defaults(func=cmd_changed)
+
+    p = sub.add_parser("tree-hash", help="content-only hash of the working tree")
+    p.set_defaults(func=cmd_tree_hash)
+
+    p = sub.add_parser("stage", help="git add the changed-since-baseline paths plus --extra")
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--extra", nargs="*", default=[])
+    p.set_defaults(func=cmd_stage)
+
+    args = ap.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

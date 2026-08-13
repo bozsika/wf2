@@ -6,6 +6,8 @@ import contextlib
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,17 +58,94 @@ def save(run_dir, m):
     os.replace(tmp, os.path.join(run_dir, MANIFEST))
 
 
-def cmd_create(a):
-    if os.path.exists(os.path.join(a.run_dir, MANIFEST)):
-        raise SystemExit("run exists: %s -- use /wf:resume or a new slug" % a.run_dir)
-    os.makedirs(a.run_dir, exist_ok=True)
-    save(a.run_dir, {
-        "id": a.id, "workflow": a.workflow, "status": "running", "spec": norm(a.spec),
-        "loop_limit": a.loop_limit, "flags": {"user_verify": a.user_verify},
+def create_manifest(run_dir, id_, workflow, spec, loop_limit, user_verify):
+    if os.path.exists(os.path.join(run_dir, MANIFEST)):
+        raise SystemExit("run exists: %s -- use /wf:resume or a new slug" % run_dir)
+    os.makedirs(run_dir, exist_ok=True)
+    save(run_dir, {
+        "id": id_, "workflow": workflow, "status": "running", "spec": norm(spec),
+        "loop_limit": loop_limit, "flags": {"user_verify": user_verify},
         "wf": wf_version(),
         "kb": {"docs": [], "coverage": None, "bytes": 0},
         "phases": [], "waiting": None, "escalations": [], "verification_source": None,
     })
+
+
+def cmd_create(a):
+    create_manifest(a.run_dir, a.id, a.workflow, a.spec, a.loop_limit, a.user_verify)
+
+
+def slug_from_spec(text, today=None):
+    """The `**Ticket:**` line's ids joined (shared prefix collapsed after the
+    first, e.g. HER-262-263-265); only that line counts -- a `Covers subtickets
+    HER-349...` body line must not widen the slug. No ticket line: date plus a
+    short slug of the subject line."""
+    for line in text.splitlines():
+        m = re.match(r"\*\*Ticket:\*\*\s*(.+)", line.strip())
+        if not m:
+            continue
+        ids = re.findall(r"\b([A-Za-z][A-Za-z0-9]*)-(\d+)\b", m.group(1))
+        if ids:
+            prefix = ids[0][0]
+            parts = ["%s-%s" % ids[0]]
+            parts += [n if p == prefix else "%s-%s" % (p, n) for p, n in ids[1:]]
+            return "-".join(parts)
+    subject = next((ln.strip().lstrip("#").strip()
+                    for ln in text.splitlines() if ln.strip()), "")
+    words = re.sub(r"[^a-z0-9]+", "-", subject.lower()).strip("-")
+    short = words[:40].rstrip("-") or "task"
+    return "%s-%s" % (today or datetime.now().strftime("%Y-%m-%d"), short)
+
+
+def cmd_setup(a):
+    """Setup steps the orchestrator prompt used to spell out one by one: slug,
+    run dir, spec copy, tree baseline, manifest -- one call, one JSON result."""
+    if bool(a.spec) == bool(a.spec_text):
+        raise SystemExit("setup needs exactly one of --spec / --spec-text")
+    if a.spec:
+        with open(a.spec, encoding="utf-8") as f:
+            text = f.read()
+    else:
+        text = a.spec_text
+    slug = (os.path.basename(os.path.normpath(a.run_dir)) if a.run_dir
+            else slug_from_spec(text))
+    run_dir = a.run_dir or os.path.join(a.runs_dir, slug)
+    create_manifest(run_dir, a.id or slug, a.workflow, "spec.md",
+                    a.loop_limit, a.user_verify)
+    dst = os.path.join(run_dir, "spec.md")
+    # Epic subtasks pass a spec decompose already wrote at the destination.
+    if a.spec and os.path.abspath(a.spec) != os.path.abspath(dst):
+        shutil.copyfile(a.spec, dst)
+    elif a.spec_text:
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(text)
+    from wf_tree import write_baseline
+    write_baseline(run_dir)
+    print(json.dumps({"run_dir": norm(run_dir), "id": a.id or slug}))
+
+
+def cmd_archive(a):
+    """Move the run's written record (*.md + manifest.json at every depth) to
+    <archive-dir>/<slug>/, then delete the rest -- probe output and logs are
+    regenerable. Only a done run: skipped and waiting_user must stay where
+    /wf:resume looks for them."""
+    m = load(a.run_dir)
+    if m["status"] != "done":
+        raise SystemExit("only a done run is archived; status is %s" % m["status"])
+    slug = os.path.basename(os.path.normpath(a.run_dir))
+    dest, n = os.path.join(a.archive_dir, slug), 1
+    while os.path.exists(dest):
+        n += 1
+        dest = os.path.join(a.archive_dir, "%s-run%d" % (slug, n))
+    for root, _dirs, files in os.walk(a.run_dir):
+        for name in files:
+            if name.endswith(".md") or name == MANIFEST:
+                src = os.path.join(root, name)
+                out = os.path.join(dest, os.path.relpath(src, a.run_dir))
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                shutil.move(src, out)
+    shutil.rmtree(a.run_dir)
+    print(json.dumps({"archived": norm(dest)}))
 
 
 def cmd_phase_start(a):
@@ -97,14 +176,28 @@ def cmd_phase_end(a):
     save(a.run_dir, m)
 
 
+def _disk_bytes(docs):
+    total = 0
+    for d in docs:
+        try:
+            total += os.path.getsize(d)
+        except OSError:
+            pass
+    return total
+
+
 def cmd_set_kb(a):
     m = load(a.run_dir)
     normalized_docs = [norm(d) for d in a.docs]
     if a.append:
-        m["kb"]["docs"] += [d for d in normalized_docs if d not in m["kb"]["docs"]]
-        m["kb"]["bytes"] += a.bytes
+        new = [d for d in normalized_docs if d not in m["kb"]["docs"]]
+        m["kb"]["docs"] += new
+        # Bytes from disk count only the actually-added docs; a caller-supplied
+        # figure for a doc that deduped away would over-count the pull metric.
+        m["kb"]["bytes"] += a.bytes if a.bytes is not None else _disk_bytes(new)
     else:
-        m["kb"] = {"docs": normalized_docs, "coverage": None, "bytes": a.bytes}
+        m["kb"] = {"docs": normalized_docs, "coverage": None,
+                   "bytes": a.bytes if a.bytes is not None else _disk_bytes(normalized_docs)}
     if a.coverage:
         m["kb"]["coverage"] = a.coverage
     save(a.run_dir, m)
@@ -283,6 +376,112 @@ def selftest():
         m2 = load(run2)
         assert m2["kb"]["docs"] == ["kb/doc1.md", "kb/doc2.md"], \
             f"Expected normalized docs, got {m2['kb']['docs']}"
+
+        # set-kb without --bytes sums on-disk sizes -- and on append, only the
+        # actually-added docs' sizes (a re-sent doc must not double-count).
+        d1 = os.path.join(td, "d1.md")
+        d2 = os.path.join(td, "d2.md")
+        with open(d1, "w", encoding="utf-8") as f:
+            f.write("x" * 10)
+        with open(d2, "w", encoding="utf-8") as f:
+            f.write("x" * 7)
+        run3 = os.path.join(td, "r3")
+        main(["create", "--run-dir", run3, "--id", "r3", "--workflow", "task", "--spec", "s"])
+        main(["set-kb", "--run-dir", run3, "--docs", d1])
+        assert load(run3)["kb"]["bytes"] == 10
+        main(["set-kb", "--run-dir", run3, "--docs", d1, d2, "--append"])
+        assert load(run3)["kb"]["bytes"] == 17, "re-sent d1 must not double-count"
+
+        # slug derivation
+        assert slug_from_spec("# T\n\n**Ticket:** HER-262, HER-263, ABC-9\n") == \
+            "HER-262-263-ABC-9"
+        assert slug_from_spec("**Ticket:** HER-111\n\nCovers subtickets HER-349, HER-350.\n") == \
+            "HER-111", "a body line must not widen the slug"
+        s = slug_from_spec("# Fix the Warehouse: Sync!\nbody", today="2026-01-02")
+        assert s == "2026-01-02-fix-the-warehouse-sync", s
+
+        # setup: one call = slug + run dir + spec copy + baseline + manifest.
+        # Baseline shells out to git status, so give it a repo to stand in.
+        cwd = os.getcwd()
+        try:
+            os.chdir(td)
+            subprocess.run(["git", "init", "-q"], check=True)
+            spec = os.path.join(td, "myspec.md")
+            with open(spec, "w", encoding="utf-8") as f:
+                f.write("# T\n\n**Ticket:** HER-500\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                main(["setup", "--workflow", "task", "--spec", spec,
+                      "--runs-dir", os.path.join(td, "runs")])
+            out = json.loads(buf.getvalue())
+            assert out["id"] == "HER-500" and out["run_dir"].endswith("/HER-500")
+            rd = os.path.join(td, "runs", "HER-500")
+            assert open(os.path.join(rd, "spec.md"), encoding="utf-8").read().startswith("# T")
+            assert os.path.exists(os.path.join(rd, "pre-run-tree.txt"))
+            assert load(rd)["workflow"] == "task" and load(rd)["spec"] == "spec.md"
+
+            # Epic-subtask shape: pre-decided run dir and id, spec already at
+            # the destination -- the same-file copy must be a silent no-op.
+            sub_dir = os.path.join(td, "runs", "EP-1", "subtasks", "1")
+            os.makedirs(sub_dir)
+            with open(os.path.join(sub_dir, "spec.md"), "w", encoding="utf-8") as f:
+                f.write("sub spec")
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["setup", "--workflow", "task", "--run-dir", sub_dir,
+                      "--id", "EP-1-s1", "--spec", os.path.join(sub_dir, "spec.md")])
+            assert load(sub_dir)["id"] == "EP-1-s1"
+            assert open(os.path.join(sub_dir, "spec.md"), encoding="utf-8").read() == "sub spec"
+
+            # --spec-text writes the spec itself; a repeat setup fails loud.
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["setup", "--workflow", "simple", "--spec-text", "tiny fix",
+                      "--runs-dir", os.path.join(td, "runs")])
+            try:
+                main(["setup", "--workflow", "task", "--spec", spec,
+                      "--runs-dir", os.path.join(td, "runs")])
+                assert False, "repeat setup over an existing run must fail"
+            except SystemExit as e:
+                assert "run exists" in str(e)
+            try:
+                main(["setup", "--workflow", "task"])
+                assert False
+            except SystemExit as e:
+                assert "exactly one" in str(e)
+
+            # archive: record files move (nested included), the rest is deleted,
+            # a second archive of the same slug suffixes, non-done refuses.
+            arch = os.path.join(td, "arch")
+            try:
+                main(["archive", "--run-dir", rd, "--archive-dir", arch])
+                assert False, "archiving a running run must refuse"
+            except SystemExit as e:
+                assert "only a done" in str(e)
+            os.makedirs(os.path.join(rd, "sub"))
+            with open(os.path.join(rd, "sub", "notes.md"), "w", encoding="utf-8") as f:
+                f.write("n")
+            with open(os.path.join(rd, "probe.log"), "w", encoding="utf-8") as f:
+                f.write("junk")
+            main(["set-status", "--run-dir", rd, "--status", "done"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["archive", "--run-dir", rd, "--archive-dir", arch])
+            dest = os.path.join(arch, "HER-500")
+            assert os.path.exists(os.path.join(dest, "manifest.json"))
+            assert os.path.exists(os.path.join(dest, "sub", "notes.md"))
+            assert not os.path.exists(os.path.join(dest, "probe.log"))
+            assert not os.path.exists(rd), "the run dir is gone after archive"
+            # rework of the same slug lands beside it, never over it
+            os.makedirs(rd)
+            with open(os.path.join(rd, "spec.md"), "w", encoding="utf-8") as f:
+                f.write("s")
+            main(["create", "--run-dir", rd, "--id", "HER-500", "--workflow", "task",
+                  "--spec", "spec.md"])
+            main(["set-status", "--run-dir", rd, "--status", "done"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                main(["archive", "--run-dir", rd, "--archive-dir", arch])
+            assert json.loads(buf.getvalue())["archived"].endswith("HER-500-run2")
+        finally:
+            os.chdir(cwd)
     print("wf_manifest selftest OK")
 
 
@@ -316,8 +515,19 @@ def main(argv=None):
     add("set-kb", cmd_set_kb,
         ("--docs", {"nargs": "*", "default": []}),
         ("--coverage", {"choices": ["none", "matched"]}),
-        ("--bytes", {"type": int, "default": 0}),
+        ("--bytes", {"type": int, "help": "omit to sum the docs' on-disk sizes"}),
         ("--append", {"action": "store_true"}))
+    p = sub.add_parser("setup")
+    p.add_argument("--run-dir", help="override the derived .claude/wf/runs/<slug> (epic subtasks)")
+    p.add_argument("--runs-dir", default=".claude/wf/runs")
+    p.add_argument("--spec")
+    p.add_argument("--spec-text")
+    p.add_argument("--id", help="override the slug-derived run id (epic subtasks)")
+    p.add_argument("--workflow", required=True, choices=["task", "epic", "simple"])
+    p.add_argument("--loop-limit", type=int, default=3)
+    p.add_argument("--user-verify", action="store_true")
+    p.set_defaults(func=cmd_setup)
+    add("archive", cmd_archive, ("--archive-dir", {"required": True}))
     add("set-status", cmd_set_status,
         ("--status", {"required": True, "choices": ["running", "done", "skipped", "waiting_user"]}),
         ("--question", {}), ("--context", {}),

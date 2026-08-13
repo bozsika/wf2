@@ -21,11 +21,7 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 ## Setup
 
 1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
-2. `RUN` = `.claude/wf/runs/<slug>` — `<slug>` is the spec's `**Ticket:**` line (ids
-   joined by `-`, e.g. `HER-262-263-265-266`) when present, else `<YYYY-MM-DD>-<short-slug>`
-   from the spec subject (today's date). Create it; copy the spec file to `$RUN/spec.md`.
-3. Baseline the tree: `git status --porcelain > "$RUN/pre-run-tree.txt"`. A dirty tree is not a blocker, but paths already dirty here are not this run's work — the commit step excludes them and the report names them.
-4. `MF create --run-dir "$RUN" --id <run-id> --workflow task --spec spec.md --loop-limit <loop_limit>` — add `--user-verify` if flagged.
+2. `MF setup --workflow task --spec <spec file> --loop-limit <loop_limit>` — add `--user-verify` if flagged. One call: derives the slug from the spec's `**Ticket:**` line (ids joined, e.g. `HER-262-263-265-266`; else `<YYYY-MM-DD>-<short-slug>` from the subject), creates the run dir under `.claude/wf/runs/`, copies the spec to `spec.md`, snapshots the tree baseline (`pre-run-tree.txt`), writes the manifest. `RUN` = the printed `run_dir`. A dirty tree is not a blocker: paths already dirty here are not this run's work — the stage step excludes them and the report names them.
 
 ## Phase 0 — Retrieve (script + your selection, no subagent)
 
@@ -33,7 +29,7 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 The score ranks candidates; **you** pick which are relevant, by each doc's `description`
 against the spec (descriptions are routing metadata — reading them is not reading KB bodies).
 Selection rules: `path_hit: true` docs are dropped last, and only to hold the target; when unsure, keep; target ≤8 docs. Every dropped path_hit doc is named in the report — a silent drop is how a failure-mode doc goes missing from the one run that needed it.
-Then `MF set-kb --run-dir "$RUN" --docs <selected paths…> --coverage <coverage> --bytes <sum of selected bytes>`.
+Then `MF set-kb --run-dir "$RUN" --docs <selected paths…> --coverage <coverage>` (bytes are summed from disk by the script).
 
 ## Phase 1 — Research (conditional)
 
@@ -52,9 +48,9 @@ Run only when coverage is `none` and the task is non-trivial, or the spec flags 
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
-**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list> --top-n 20` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Select from the new candidates by description under the same rules (`path_hit` dropped last and named in the report when dropped, unsure = keep, whole set still targets ≤8). Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths> --bytes <new bytes>`. The manifest records the **full selected** list.
+**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list> --top-n 20` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Select from the new candidates by description under the same rules (`path_hit` dropped last and named in the report when dropped, unsure = keep, whole set still targets ≤8). Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths>`. The manifest records the **full selected** list.
 
-**Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: rerun the script with `--phase implement` and again with `--phase review` (same `--top-n 20`), intersect each result with your selected set, and hand each phase its own slice. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
+**Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: `python "$SCRIPTS/kb_retrieve.py" --restrict-to <selected paths…> --phase implement`, and again with `--phase review` — a pure frontmatter filter, no re-scoring and no intersection on your side. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. Docs reported `missing` were deleted since selection — drop them and say so in the report. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
 
 ## Phases 3–6 — the loop (attempt A = 1 … loop_limit)
 
@@ -80,7 +76,7 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   - Default (`no_stops` false), or the blocker names a **security** exposure (always, `no_stops` notwithstanding): `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
   - `no_stops` true (non-security): decide it yourself — the most defensible, most *reversible* answer. Write decision + reasoning + what would reverse it to `$RUN/escalation-answer.md`, then continue exactly as `/wf:resume` would with that answer: re-run the escalating phase with the file as extra input. Every auto-decided escalation is surfaced prominently in the report — decide-and-log, never decide-and-bury.
 - Otherwise (review `FAIL` or verify fail) and A < loop_limit → back to 3 with A+1; findings travel only as file paths. A review `FAIL` additionally triggers, before the re-dispatch:
-  - **Failure retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/review-<A>.md" --paths <files changed since run start: `git status --porcelain` now, minus the paths in `$RUN/pre-run-tree.txt`> --top-n 20` — actual changed files beat the plan's forecast, and findings text fires triggers the spec never did. Select by description under the phase-0 rules; append only docs not already selected (`MF set-kb --append`); the whole set still targets ≤8.
+  - **Failure retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/review-<A>.md" --paths <the `changed` list from `python "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`> --top-n 20` — actual changed files beat the plan's forecast, and findings text fires triggers the spec never did. Select by description under the phase-0 rules; append only docs not already selected (`MF set-kb --append`); the whole set still targets ≤8.
   - **Narrowed doc lists**: the next implement and review dispatches get the union of the docs named in the review return's `KB:` line (passed as-is — the reviewer's explicit call beats the `phases:` slice) and any newly appended docs (these filtered through the matching `--phase` call). `KB: none` with nothing newly appended → the retry runs on the findings file alone. A `FAIL` return **missing** the `KB:` line is a reviewer slip — fall back to the full per-phase slices rather than silently stripping all KB context. A verify-only fail (review passed) changes nothing: full slices as before.
 - A == loop_limit → `MF set-status --run-dir "$RUN" --status skipped`; report what kept failing and that state is saved for `/wf:resume <run-id>`; **stop**.
 
@@ -91,16 +87,15 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 `MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
 
 **Archive** (config `archive_dir` set only — default unset, runs stay in `.claude/wf/runs/`):
-move the run's **written record** to `<archive_dir>/<slug>/` and delete what is left of
-`$RUN`. The record is `*.md` and `manifest.json` at every depth (an epic's `subtasks/<n>/`
-included, moved inside the parent — never archived individually); everything else is probe
-output, screenshots and host logs, regenerable and never part of the archive. If
-`<archive_dir>/<slug>/` already exists — a rework of the same ticket — suffix `-run2`,
-`-run3`, … and never overwrite. Then **rebind `$RUN` to the archived path** so the commit
-below stages it there. Only a `done` run is archived: `skipped` and `waiting_user` runs
-stay in `.claude/wf/runs/` where `/wf:resume <run-id>` can still find them.
+`MF archive --run-dir "$RUN" --archive-dir <archive_dir>` — moves the written record
+(`*.md` and `manifest.json` at every depth, an epic's `subtasks/<n>/` travelling inside
+the parent, never archived individually), suffixes `-run2`, `-run3`, … when the slug
+already exists, deletes the regenerable rest (probe output, screenshots, host logs), and
+refuses any run not `done` — `skipped` and `waiting_user` runs stay in `.claude/wf/runs/`
+where `/wf:resume <run-id>` can still find them. Then **rebind `$RUN` to the printed
+`archived` path** so the commit below stages it there.
 
-**Commit** (config `auto_commit` true only): stage exactly the files changed since run start — `git status --porcelain` now, minus the paths recorded in `$RUN/pre-run-tree.txt` — plus `$RUN` and the KB writeback, and commit once, subject derived from the spec title — follow the project's commit conventions. **Never `git add -A`**; name any excluded pre-dirty path in the report. With `auto_commit` false (default), everything stays uncommitted for the user.
+**Commit** (config `auto_commit` true only): `python "$SCRIPTS/wf_tree.py" stage --run-dir "$RUN" --extra "$RUN" <KB writeback paths>` — stages exactly the files changed since run start plus the extras; **never `git add -A`**. Commit once, subject derived from the spec title — follow the project's commit conventions; name the printed `pre_dirty_skipped` paths in the report. With `auto_commit` false (default), everything stays uncommitted for the user.
 
 ## Report
 

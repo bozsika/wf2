@@ -8,9 +8,10 @@ argument-hint: <spec-file | free text> [--user-verify]
 For work small enough to need no plan. Everything runs in this session — reading
 KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
 
-1. **Setup**: config defaults as `/wf:task`, including `KB` = resolved `kb_dir`. `RUN` naming follows the same ticket-or-date-slug rule as `/wf:task` Setup step 2.
-   If the argument is a file, copy it to `$RUN/spec.md`; otherwise write the free
-   text there. `MF create --run-dir "$RUN" --id <run-id> --workflow simple --spec spec.md` (add `--user-verify` if flagged).
+1. **Setup**: config defaults as `/wf:task`, including `KB` = resolved `kb_dir`.
+   `MF setup --workflow simple --spec <file>` — or `--spec-text "<the free text>"`
+   when the argument is not a file; add `--user-verify` if flagged. Slug, run dir,
+   `spec.md`, tree baseline and manifest in one call; `RUN` = the printed `run_dir`.
 2. **Retrieve** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <files, if the task names any> --top-n 20`; pick the relevant docs by `description` (`path_hit: true` docs dropped last and named in the report when dropped; unsure = keep; target ≤8), record the selection with `MF set-kb …`. Read the selected docs; respect the failure modes.
 3. **Do**: `MF phase-start --phase do`. Make the change. Minimalism rules bind:
    only what the task requires; reuse existing helpers; stdlib before dependencies;
@@ -30,6 +31,7 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    `${CLAUDE_PLUGIN_ROOT}/prompts/writeback-phase.md` yourself (KB dir: `$KB`) — draft to
    `$RUN/writeback/`, run `wf_gate.py`; `MF phase-end --phase writeback --status pass`.
 6. `MF set-status --status done`, then the **Archive** step from `/wf:task` phase 7
-   (config `archive_dir`). With config `auto_commit` true, commit the run's changes
-   plus `$RUN` (subject from the spec title, project commit conventions).
+   (config `archive_dir`). With config `auto_commit` true, stage via
+   `python "$SCRIPTS/wf_tree.py" stage --run-dir "$RUN" --extra "$RUN"` and commit
+   (subject from the spec title, project commit conventions).
    One-paragraph report.

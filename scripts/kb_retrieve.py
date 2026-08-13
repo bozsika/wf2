@@ -113,6 +113,24 @@ def wanted_by(meta, phase):
     return phase in declared
 
 
+def restrict(doc_paths, phase):
+    """Filter an already-selected doc list by `phases:` frontmatter -- no
+    scanning, no scoring. A doc without frontmatter (or without the key) was
+    selected on judgment already and goes to every phase; only an explicit
+    `phases:` that omits this phase drops it. Deleted files are reported, not
+    silently skipped."""
+    docs, missing = [], []
+    for p in doc_paths:
+        if not os.path.isfile(p):
+            missing.append(norm(p))
+            continue
+        with open(p, encoding="utf-8", errors="replace") as f:
+            meta, _ = parse_frontmatter(f.read())
+        if meta is None or wanted_by(meta, phase):
+            docs.append(norm(p))
+    return {"docs": docs, "missing": missing}
+
+
 def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
     scored = []
     for root, _dirs, files in os.walk(kb_dir):
@@ -235,6 +253,21 @@ def selftest():
                      b"body with a bad byte: \xff\xfe end\n")
         r = retrieve(td, "zzzscan", [])  # would raise UnicodeDecodeError pre-fix
         assert any(d["path"].endswith("badenc.md") for d in r["docs"])
+
+        # restrict: pure frontmatter filter over an already-selected list.
+        tagged = os.path.join(td, "failure-modes", "reviewonly.md")
+        untagged = os.path.join(td, "failure-modes", "auth.md")
+        bare = os.path.join(td, "bare.md")
+        with open(bare, "w", encoding="utf-8") as f:
+            f.write("no frontmatter at all\n")
+        r = restrict([tagged, untagged, bare, os.path.join(td, "gone.md")], "implement")
+        assert norm(tagged) not in r["docs"], "phases: [review] must drop implement"
+        assert norm(untagged) in r["docs"], "untagged docs go to every phase"
+        assert norm(bare) in r["docs"], "a selected doc without frontmatter stays"
+        assert r["missing"] == [norm(os.path.join(td, "gone.md"))]
+        r = restrict([tagged], "review")
+        assert r["docs"] == [norm(tagged)]
+        assert restrict([tagged, untagged], None)["docs"] == [norm(tagged), norm(untagged)]
     print("kb_retrieve selftest OK")
 
 
@@ -248,10 +281,16 @@ def main(argv=None):
     ap.add_argument("--top-n", type=int, default=8)
     ap.add_argument("--phase", help="keep only docs whose `phases:` lists this phase "
                                     "(docs without the key are kept for every phase)")
+    ap.add_argument("--restrict-to", nargs="*",
+                    help="already-selected doc paths: skip scan and scoring, output "
+                         "the subset wanted by --phase")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
+        return
+    if args.restrict_to is not None:
+        print(json.dumps(restrict(args.restrict_to, args.phase), indent=2))
         return
     text = args.task_text
     if args.task_file:
