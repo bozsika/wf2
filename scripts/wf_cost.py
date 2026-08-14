@@ -13,8 +13,9 @@ import glob
 import json
 import os
 import re
+import sys
 
-PHASE_RE = re.compile(r"prompts[/\\](\w+)-phase\.md")
+PHASE_RE = re.compile(r"prompts[/\\]([\w-]+)-phase\.md")
 RUN_RE = re.compile(r"wf[/\\]+runs[/\\]+([\w.-]+(?:[/\\]+subtasks[/\\]+\d+)?)")
 ATTEMPT_RE = re.compile(r"Attempt:\s*(\d+)")
 
@@ -79,7 +80,17 @@ def project_dirs(root, cwd):
             if os.path.isdir(d) and os.path.basename(d).lower().startswith(slug)]
 
 
+def norm_match(s):
+    """Archive-style argument -> run id: `tasks/archive/HER-272-run2` matches run
+    `HER-272`. Strips leading path and `-runN` suffixes; a `subtasks/<n>` tail is
+    kept so archived epic subtasks stay addressable."""
+    s = re.sub(r"-run\d+(?=/|$)", "", s.replace("\\", "/").rstrip("/"))
+    m = re.search(r"([^/]+(?:/subtasks/\d+)?)$", s)
+    return m.group(1) if m else s
+
+
 def report(dirs, match):
+    match = [norm_match(s) for s in match]
     rows = []
     for d in dirs:
         for f in glob.glob(os.path.join(d, "*", "subagents", "agent-*.jsonl")):
@@ -119,16 +130,34 @@ def selftest():
         # non-wf transcript is ignored
         with open(os.path.join(sub, "agent-a2.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"type": "user", "message": {"content": "explore stuff"}}) + "\n")
+        # on-end is dispatched via prompts/on-end-phase.md like every other phase;
+        # the hyphenated name must parse (it used to fall out of the report entirely)
+        with open(os.path.join(sub, "agent-a3.jsonl"), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(l) + "\n" for l in [
+                {"type": "user", "message": {"role": "user", "content":
+                    "Read and follow `x/prompts/on-end-phase.md`. Run dir: "
+                    "`.claude/wf/runs/HER-1`."}},
+                {"type": "assistant", "message": {"usage": usage}}])
 
         r = report([os.path.join(td, "proj")], match=[])
-        assert len(r["phase_dispatches"]) == 1, r
-        row = r["phase_dispatches"][0]
-        assert row["run"] == "HER-1/subtasks/2" and row["phase"] == "implement", row
+        assert len(r["phase_dispatches"]) == 2, r
+        rows_by_phase = {x["phase"]: x for x in r["phase_dispatches"]}
+        row = rows_by_phase["implement"]
+        assert row["run"] == "HER-1/subtasks/2", row
         assert row["attempt"] == 3 and row["agent"] == "wf-phase", row
         assert row["api_calls"] == 2 and row["cache_read"] == 2000, row
         assert row["peak_ctx"] == 1125, row
-        assert r["total"]["output"] == 40, r
+        assert rows_by_phase["on-end"]["run"] == "HER-1", rows_by_phase
+        assert r["total"]["output"] == 60, r
         assert report([os.path.join(td, "proj")], match=["HER-9"])["phase_dispatches"] == []
+
+        # --match takes archive-style paths, not just bare run ids
+        assert norm_match("tasks/archive/HER-272-run2") == "HER-272"
+        assert norm_match("tasks\\archive\\HER-272-run2\\") == "HER-272"
+        assert norm_match("HER-900-run2/subtasks/1") == "HER-900/subtasks/1"
+        assert norm_match("HER-272") == "HER-272"
+        m = report([os.path.join(td, "proj")], match=["tasks/archive/HER-1-run3"])
+        assert len(m["phase_dispatches"]) == 2, m
     print("wf_cost selftest OK")
 
 
@@ -144,7 +173,11 @@ def main(argv=None):
         selftest()
         return
     dirs = project_dirs(args.projects_root, os.getcwd())
-    print(json.dumps(report(dirs, args.match), indent=2))
+    r = report(dirs, args.match)
+    if args.match and not r["phase_dispatches"]:
+        print("no dispatches matched %s -- a zeroed report follows" % args.match,
+              file=sys.stderr)
+    print(json.dumps(r, indent=2))
 
 
 if __name__ == "__main__":

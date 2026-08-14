@@ -30,4 +30,15 @@ Rules: short. **No how** — a spec is not a plan: no implementation approach, n
 file names unless the user gave them. Do not invent success criteria the user did
 not imply; if they are unclear from the text, ask before writing.
 
-Show the saved spec and mention `/wf:task <path>` and `/wf:epic <path>`.
+Show the saved spec, then recommend one workflow — the first that fits, in order:
+
+- `/wf:simple <path>` — one concern, obvious approach, a handful of files, nothing
+  to design. No plan phase, runs inline.
+- `/wf:task <path>` — one concern, but the approach needs deciding, several files
+  with ordering constraints, or a contract/behaviour worth reviewing.
+- `/wf:epic <path>` — more than one independently shippable deliverable, or the
+  success criteria only make sense split into subtasks with dependencies.
+
+Name the runner-up too, one clause on why you did not pick it. Sizing is a guess
+from the spec text; `/wf:simple` fails over to `/wf:task` on its own if it turns
+out to need a plan.

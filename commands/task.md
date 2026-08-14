@@ -51,7 +51,7 @@ Run only when coverage is `none` and the task is non-trivial, or the spec flags 
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
-**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <plan file list> --top-n 20 --select` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths. Veto/add from the default as in phase 0 (dropped path_hits named in the report); keep the whole selected set near ≤8 by vetoing the weakest non-path_hit docs. Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths>`. The manifest records the **full selected** list.
+**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/plan.md" --paths <plan file list> --top-n 20 --select` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths, and the plan is the richer trigger text (the spec already fired its keywords in phase 0, and those selections persist). Veto/add from the default as in phase 0 (dropped path_hits named in the report); keep the whole selected set near ≤8 by vetoing the weakest non-path_hit docs. Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths>`. The manifest records the **full selected** list.
 
 **Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: `python "$SCRIPTS/kb_retrieve.py" --restrict-to <selected paths…> --phase implement`, and again with `--phase review` — a pure frontmatter filter, no re-scoring and no intersection on your side. A doc is dropped from a phase only when its frontmatter has a `phases:` key that omits that phase — untagged docs go to every phase, so an untagged KB behaves exactly as before. Docs reported `missing` were deleted since selection — drop them and say so in the report. This matters because the KB rides in context on *every* call of *every* loop attempt, not once per run.
 
@@ -102,11 +102,12 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 `MF phase-start --phase on-end`; dispatch one subagent (`phase_agents.writeback`) with every
 instruction in one go — they share the run's outcome, and re-reading it per instruction is the
 only cost of splitting them:
-> Carry out each instruction below against this finished run, then stop. Run dir: `$RUN`. Spec: `$RUN/spec.md`. Outcome artifacts — read only the ones an instruction actually needs, whichever exist: `$RUN/deviations.md`, `$RUN/verify.md`, `$RUN/escalation-answer.md`, `$RUN/review-<A>.md`. Report facts as the artifacts state them; never re-derive an outcome from the code, and change no file in the repo. Instructions: <config `on_end` entries verbatim, numbered>. Return ≤150 tokens: one line per instruction — what it did, or that it correctly did nothing.
+> Read and follow `$PROMPTS/on-end-phase.md`. Run dir: `$RUN`. Spec: `$RUN/spec.md`. Instructions: <config `on_end` entries verbatim, numbered>.
 
-`MF phase-end --phase on-end` with its verdict. These hooks run downstream of already-shipped
-code: a rejected write is `--status fail` plus a report line, never a failed run and never a
-retry loop. A non-empty `on_end` **is** the standing authorization for those side effects.
+`MF phase-end --phase on-end` with its verdict — any `FAILED:` line is `--status fail`. These
+hooks run downstream of already-shipped code: a rejected write is `--status fail` plus a report
+line, never a failed run and never a retry loop. A non-empty `on_end` **is** the standing
+authorization for those side effects.
 
 Then `MF set-status --run-dir "$RUN" --status done`.
 
@@ -120,7 +121,7 @@ already exists, deletes the regenerable rest (probe output, screenshots, host lo
 refuses any run not `done` — `skipped` and `waiting_user` runs stay in `.claude/wf/runs/`
 where `/wf:resume <run-id>` can still find them.
 
-**Commit** (config `auto_commit` true only): `git add -- <the `archived` path printed above; or "$RUN" when archive did not run>`, then commit the staged set once, subject derived from the spec title — follow the project's commit conventions. With `auto_commit` false (default), everything stays uncommitted for the user.
+**Commit** (config `auto_commit` true only): `git add -- <the `archived` path printed above; or "$RUN" when archive did not run>`, then commit the staged set once, subject derived from the spec title and prefixed with the spec's `**Ticket:**` ids when that line exists — one bracket per id, no separator: `[HER-272] <subject>`, `[HER-262][HER-263] <subject>`. Ticket ids live in the commit subject only, never in code comments. Beyond that, follow the project's commit conventions. With `auto_commit` false (default), everything stays uncommitted for the user.
 
 ## Report
 

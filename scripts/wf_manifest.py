@@ -59,8 +59,14 @@ def save(run_dir, m):
 
 
 def create_manifest(run_dir, id_, workflow, spec, loop_limit, user_verify):
-    if os.path.exists(os.path.join(run_dir, MANIFEST)):
-        raise SystemExit("run exists: %s -- use /wf:resume or a new slug" % run_dir)
+    path = os.path.join(run_dir, MANIFEST)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        # A phase-less `running` manifest is an aborted setup: /wf:resume cannot
+        # advance it either, so reclaim it. Anything with history refuses.
+        if old.get("phases") or old.get("status") != "running":
+            raise SystemExit("run exists: %s -- use /wf:resume or a new slug" % run_dir)
     os.makedirs(run_dir, exist_ok=True)
     save(run_dir, {
         "id": id_, "workflow": workflow, "status": "running", "spec": norm(spec),
@@ -441,6 +447,20 @@ def selftest():
         assert load(run) == before, "create must not have modified the existing manifest"
         assert load(run)["phases"], "existing phase history must survive a repeat create"
 
+        # A phase-less running stub (aborted setup) is reclaimed by a repeat create;
+        # any non-running status keeps refusing even with no phases.
+        stub = os.path.join(td, "stub")
+        main(["create", "--run-dir", stub, "--id", "s1", "--workflow", "task", "--spec", "a.md"])
+        main(["create", "--run-dir", stub, "--id", "s2", "--workflow", "task", "--spec", "b.md"])
+        assert load(stub)["id"] == "s2" and load(stub)["spec"] == "b.md", \
+            "a phase-less running stub must be reclaimed"
+        main(["set-status", "--run-dir", stub, "--status", "skipped"])
+        try:
+            main(["create", "--run-dir", stub, "--id", "s3", "--workflow", "task", "--spec", "c.md"])
+            assert False, "a skipped run must refuse even with no phases"
+        except SystemExit as e:
+            assert "run exists" in str(e)
+
         # Test path normalization
         run2 = os.path.join(td, "r2")
         main(["create", "--run-dir", run2, "--id", "r2", "--workflow", "task",
@@ -515,14 +535,20 @@ def selftest():
             assert load(sub_dir)["id"] == "EP-1-s1"
             assert open(os.path.join(sub_dir, "spec.md"), encoding="utf-8").read() == "sub spec"
 
-            # --spec-text writes the spec itself; a repeat setup fails loud.
+            # --spec-text writes the spec itself.
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["setup", "--workflow", "simple", "--spec-text", "tiny fix",
                       "--runs-dir", os.path.join(td, "runs")])
+            # A repeat setup reclaims the phase-less stub silently; once the run
+            # has any phase history it fails loud.
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["setup", "--workflow", "task", "--spec", spec,
+                      "--runs-dir", os.path.join(td, "runs")])
+            main(["phase-start", "--run-dir", rd, "--phase", "plan", "--attempt", "1"])
             try:
                 main(["setup", "--workflow", "task", "--spec", spec,
                       "--runs-dir", os.path.join(td, "runs")])
-                assert False, "repeat setup over an existing run must fail"
+                assert False, "repeat setup over a run with history must fail"
             except SystemExit as e:
                 assert "run exists" in str(e)
             try:

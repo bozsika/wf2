@@ -8,11 +8,14 @@ description: Report metrics over all workflow runs
    When config `archive_dir` is set, pass it as a second `--runs-dir` value
    (`--runs-dir .claude/wf/runs <archive_dir>`) — done runs live there, so omitting
    it reports only in-flight and failed work and every rate comes out wrong.
+   Phase tokens are transcript-derived peak context wherever a transcript exists
+   (the Task-tool figure the manifest records under-reports, ~2× on the deep tier);
+   the report's `token_source` says how many phases fell back to the manifest number.
 2. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_cost.py"` — real API traffic per
-   phase dispatch, read from the subagent transcripts (`--match <run-id…>` to scope).
-   The manifests' `agent_tokens` is each phase's peak context; traffic is
-   calls × context, and this is where cost actually lives — a modest-context phase
-   making 250 calls outweighs a huge-context phase making 60.
+   phase dispatch, read from the subagent transcripts (`--match <run-id…>` to scope;
+   archive paths like `tasks/archive/HER-272-run2` resolve to their run id).
+   Traffic is calls × context, and this is where cost actually lives — a
+   modest-context phase making 250 calls outweighs a huge-context phase making 60.
 3. Render both JSONs as short tables: rates; token spend (total, retry vs
    first-attempt, per phase, per workflow — epic subtask spend rolls up under
    epic — per agent (stamped phases only; name the unstamped count), by status,

@@ -5,6 +5,8 @@ import json
 import os
 from datetime import datetime
 
+import wf_cost
+
 
 def find_manifests(runs_dirs):
     """Walk one or more run roots. Archived done-runs live under a second root
@@ -20,6 +22,7 @@ def find_manifests(runs_dirs):
                     m = json.load(f)
                 rel = os.path.relpath(root, runs_dir).replace("\\", "/")
                 m["_subtask"] = "subtasks" in rel.split("/")  # nested under an epic run
+                m["_rel"] = rel  # dir under its root; joins to transcript runs
                 out.append(m)
     return out
 
@@ -29,6 +32,30 @@ def secs(a, b):
         return (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
     except (TypeError, ValueError):
         return None
+
+
+def apply_transcript_tokens(manifests, cost_rows):
+    """Overwrite each phase's `agent_tokens` with the transcript's peak_ctx where a
+    transcript exists. The Task-tool figure the manifest records under-reports —
+    an advisor call is invisible to it, ~2x low on the deep tier — so the
+    transcript is the trusted number and the manifest only a fallback. Keyed on
+    the run dir (archive `-runN` suffix stripped), phase, attempt; a reworked slug
+    shares transcripts with its earlier run, so peaks may blend across reworks."""
+    peak = {}
+    for r in cost_rows:
+        key = (r["run"], r["phase"], r.get("attempt", 1))
+        peak[key] = max(peak.get(key, 0), r["peak_ctx"])
+    counts = {"transcript": 0, "manifest_fallback": 0}
+    for m in manifests:
+        run = wf_cost.norm_match(m.get("_rel") or m.get("id") or "")
+        for p in m.get("phases", []):
+            key = (run, p["phase"], p.get("attempt", 1))
+            if key in peak:
+                p["agent_tokens"] = peak[key]
+                counts["transcript"] += 1
+            elif p.get("agent_tokens"):
+                counts["manifest_fallback"] += 1
+    return counts
 
 
 def report(manifests, token_budget=100000):
@@ -332,6 +359,27 @@ def selftest():
             assert len(find_manifests([td, os.path.join(arch, "nope")])) == 7
 
         assert report([]) == {"runs": 0}, "Empty manifests should return {\"runs\": 0}"
+
+        # Transcript peak_ctx overrides the manifest's agent_tokens; keyed on the
+        # run dir so archived (`-runN`) runs and epic subtasks both join; phases
+        # with no transcript keep the manifest figure and count as fallback.
+        ms = [
+            {"id": "HER-272", "_rel": "HER-272-run2", "phases": [
+                {"phase": "review", "attempt": 1, "agent_tokens": 131059},
+                {"phase": "verify", "attempt": 1, "agent_tokens": 50}]},
+            {"id": "HER-900-s1", "_rel": "HER-900/subtasks/1", "phases": [
+                {"phase": "implement", "attempt": 2, "agent_tokens": 10}]},
+        ]
+        rows = [
+            {"run": "HER-272", "phase": "review", "attempt": 1, "peak_ctx": 255489},
+            {"run": "HER-272", "phase": "review", "attempt": 1, "peak_ctx": 200000},
+            {"run": "HER-900/subtasks/1", "phase": "implement", "attempt": 2, "peak_ctx": 77},
+        ]
+        counts = apply_transcript_tokens(ms, rows)
+        assert counts == {"transcript": 2, "manifest_fallback": 1}, counts
+        assert ms[0]["phases"][0]["agent_tokens"] == 255489, "max of duplicate rows wins"
+        assert ms[0]["phases"][1]["agent_tokens"] == 50, "no transcript -> manifest kept"
+        assert ms[1]["phases"][0]["agent_tokens"] == 77, "subtask joins on its dir"
     print("wf_metrics selftest OK")
 
 
@@ -339,13 +387,24 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--runs-dir", nargs="+", default=[".claude/wf/runs"])
     ap.add_argument("--token-budget", type=int, default=100000)
+    ap.add_argument("--projects-root",
+                    default=os.path.join(os.path.expanduser("~"), ".claude", "projects"))
+    ap.add_argument("--no-transcripts", action="store_true",
+                    help="skip the transcript scan; report the manifests' agent_tokens as-is")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return
     manifests = find_manifests([d for d in args.runs_dir if os.path.isdir(d)])
-    print(json.dumps(report(manifests, args.token_budget), indent=2))
+    out_extra = {}
+    if not args.no_transcripts:
+        rows = wf_cost.report(
+            wf_cost.project_dirs(args.projects_root, os.getcwd()), [])["phase_dispatches"]
+        out_extra["token_source"] = apply_transcript_tokens(manifests, rows)
+    out = report(manifests, args.token_budget)
+    out.update(out_extra)
+    print(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":
