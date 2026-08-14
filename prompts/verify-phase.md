@@ -29,12 +29,27 @@ reason to re-drive everything.
    heading — for integrate-verify those are success criteria too; collect and
    verdict them the same way.
 
-**Cheapest tier first (binding).** A criterion answerable without a browser —
-a model/config dump, a headless command, a read-only query — is answered there,
-and the artifact names the tier that answered it. The browser is reserved for
-what only a rendered app can show: live behaviour, user-visible flow, editor
-state. Driving the UI to read a fact a dump already carries is this phase's
-main cost multiplier.
+**Cheapest tier first (binding).** The plan's **Verification map** already
+assigns each criterion its tier — execute the assignments, don't re-derive
+strategy with a browser open. A criterion mapped to the test tier is settled by
+the test run inside `verify_commands`; never re-drive it interactively. Escalate
+a criterion to a higher tier only when the assigned one demonstrably cannot
+answer it, and say so in the artifact. Without a map (older plans), assign
+tiers yourself: a criterion answerable without a browser — a model/config dump,
+a headless command, a read-only query — is answered there, and the artifact
+names the tier that answered it. The browser is reserved for what only a
+rendered app can show: live behaviour, user-visible flow, editor state.
+Driving the UI to read a fact a dump already carries is this phase's main cost
+multiplier.
+
+**Interactive tooling hygiene (binding).** Prefer the project's scripted
+harness (one command, one result) over per-action tool round-trips. Where
+interactive driving is genuinely needed: batch the interaction into scripted
+evaluation blocks rather than click-and-look sequences; read a value back with
+a targeted evaluation returning just that value; capture a full page
+snapshot/screenshot only when the criterion is itself visual. Every tool
+round-trip re-sends your whole context — a criterion driven in 3 calls costs a
+tenth of the same criterion driven in 30.
 
 **Dataset precheck (binding).** Before driving the UI for any criterion, confirm
 the current dataset can actually produce the state the drive needs — usually one

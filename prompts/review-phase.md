@@ -37,6 +37,12 @@ implement agent reads this artifact as its findings list; anything phrased as
 blocking gets executed at implement cost, duplicating the verify phase that
 runs anyway.
 
+A warning is, by definition, something no further attempt should be spent on this
+run — deferrable to the project's knowledge writeback or a later task. If a finding
+must be fixed before this run ships, it belongs in a `FAIL` verdict; a `PASS` whose
+warnings secretly need fixing is a mis-verdict, because the orchestrator never
+dispatches cleanup after a `PASS`.
+
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
 findings. Tag each finding with the KB doc path(s) it rests on — from the docs
 you were given only — or `none`; the retrying implementer reads these to know

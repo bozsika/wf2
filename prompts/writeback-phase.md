@@ -10,6 +10,11 @@ Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB d
    terms the code encodes implicitly, conventions where no code exemplar exists,
    failure modes discovered (review/verify failures that looked right are failure-mode
    material). Never structure or current behaviour — that is read from code.
+   Also harness gaps: an interaction verify had to hand-script through
+   interactive tooling because the project's scripted harness lacks a verb for
+   it. The second run to hand-script the same interaction has paid for the verb
+   — name it in your return as a harness-extension candidate (it is report
+   material for the user, not a KB doc).
 2. Draft each doc into `<run-dir>/writeback/<folder>/<name>.md`, mirroring the KB
    layout (decisions/ domain/ conventions/ failure-modes/), with frontmatter:
    ---

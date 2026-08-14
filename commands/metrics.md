@@ -4,18 +4,24 @@ description: Report metrics over all workflow runs
 
 # /wf:metrics
 
-1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_metrics.py" --runs-dir .claude/wf/runs`
-   — pass `--token-budget <agent_token_budget>` from `.claude/wf/config.json` if set.
+1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_metrics.py" --runs-dir .claude/wf/runs`.
    When config `archive_dir` is set, pass it as a second `--runs-dir` value
    (`--runs-dir .claude/wf/runs <archive_dir>`) — done runs live there, so omitting
    it reports only in-flight and failed work and every rate comes out wrong.
-2. Render the JSON as short tables: rates; token spend (total, retry vs
+2. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_cost.py"` — real API traffic per
+   phase dispatch, read from the subagent transcripts (`--match <run-id…>` to scope).
+   The manifests' `agent_tokens` is each phase's peak context; traffic is
+   calls × context, and this is where cost actually lives — a modest-context phase
+   making 250 calls outweighs a huge-context phase making 60.
+3. Render both JSONs as short tables: rates; token spend (total, retry vs
    first-attempt, per phase, per workflow — epic subtask spend rolls up under
-   epic — by status, and escalated runs); KB pull volume; budget violations;
-   wall-clock per run and phase (active phase time; waiting_user gaps excluded).
-3. Add the reading, one line each, only where the signal is nonzero:
+   epic — by status, and escalated runs); KB pull volume; wall-clock per run and
+   phase (active phase time; waiting_user gaps excluded); traffic per phase
+   (api_calls, output, cache read/write) with the worst call-count offenders named.
+4. Add the reading, one line each, only where the signal is nonzero:
    high `coverage_none` → this maps the KB's gaps; high `skipped` → loop_limit or
    spec quality is wrong; retry-heavy spend → work is being redone, not done;
-   large KB pulls → retrieval matches too broadly.
+   large KB pulls → retrieval matches too broadly; call-count outliers → that
+   phase needs batching or a scripted harness, not a bigger context.
 
 Every number comes from the script — no model math.

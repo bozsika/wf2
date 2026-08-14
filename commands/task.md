@@ -16,11 +16,11 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 - Every heavy phase (research, plan, implement, review, tool-verify, writeback) runs in a **fresh subagent** (Task tool).
 - Accept at most ~300 tokens back from any subagent; the artifact files carry the detail.
 - If `phase_agents.<phase>` names an agent, dispatch that phase with it as the Task tool's `subagent_type` — the agent definition carries the model and effort. Phases with no entry use the default subagent. Applies to every dispatch below, including loop reattempts.
-- Update the manifest via `MF` at **every** phase transition, and record each subagent's token usage from the Task tool result with `phase-end --agent-tokens`. When the tool result carries no usage figure, omit `--agent-tokens` entirely — metrics must never contain estimated numbers.
+- Update the manifest via `MF` at **every** phase transition, and record each subagent's token usage from the Task tool result with `phase-end --agent-tokens`. When the tool result carries no usage figure, omit `--agent-tokens` entirely — metrics must never contain estimated numbers. (The figure is the subagent's peak context, not its traffic; `scripts/wf_cost.py` reads real traffic from transcripts.)
 
 ## Setup
 
-1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `agent_token_budget` 100000, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
+1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
 2. `MF setup --workflow task --spec <spec file> --loop-limit <loop_limit>` — add `--user-verify` if flagged. One call: derives the slug from the spec's `**Ticket:**` line (ids joined, e.g. `HER-262-263-265-266`; else `<YYYY-MM-DD>-<short-slug>` from the subject), creates the run dir under `.claude/wf/runs/`, copies the spec to `spec.md`, snapshots the tree baseline (`pre-run-tree.txt`), writes the manifest. `RUN` = the printed `run_dir`. A dirty tree is not a blocker: paths already dirty here are not this run's work — the stage step excludes them and the report names them.
 
 ## Phase 0 — Retrieve (script + your selection, no subagent)
@@ -71,7 +71,12 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 - Otherwise: `MF phase-start --phase verify --attempt A`. Truncate the log once (`: > "$RUN/verify.log"`), then run each `verify_commands` entry via Bash as `<cmd> >> "$RUN/verify.log" 2>&1`; the exit codes decide pass/fail — do not read the log. If `phase_tools.verify` is non-empty, dispatch a subagent with `$PROMPTS/verify-phase.md` (it writes `$RUN/verify.md`) instead of running commands yourself — pass Attempt: A; the prior `$RUN/verify.md` is its delta baseline on A > 1. `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto`. A `BLOCKED` return escalates per the loop gate — verify is where "no tooling here can answer this" surfaces, and re-looping cannot conjure the tooling.
 
 **6 Loop gate (you, the orchestrator)** —
-- Review `PASS` **and** verify pass → Phase 7.
+- Review `PASS` **and** verify pass → Phase 7. A `PASS` with warnings is a pass: warnings
+  ride the writeback (pass them as `Lessons:`) or the next task — never spend an implement
+  attempt on them. Any code-touching dispatch costs its full cold-start (context floor plus a
+  mandatory build-and-test cycle) no matter how small the diff, so "it's only a one-line
+  cleanup" never makes the pass cheap. A finding that genuinely must land this run is the
+  reviewer's call to make via `FAIL`, not yours to re-add after a `PASS`.
 - Any phase returned `PLAN-DEFECT` or `BLOCKED` → **escalate**: `MF add-escalation --run-dir "$RUN" --phase <p> --reason "<…>"`. Then:
   - Default (`no_stops` false), or the blocker names a **security** exposure (always, `no_stops` notwithstanding): `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
   - `no_stops` true (non-security): decide it yourself — the most defensible, most *reversible* answer. Write decision + reasoning + what would reverse it to `$RUN/escalation-answer.md`, then continue exactly as `/wf:resume` would with that answer: re-run the escalating phase with the file as extra input. Every auto-decided escalation is surfaced prominently in the report — decide-and-log, never decide-and-bury.

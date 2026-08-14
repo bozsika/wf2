@@ -21,7 +21,8 @@ review artifact named in your dispatch and the verify output carrying the findin
    `<run-dir>/probes.md`: each question, the command, its output, the answer.
    A question you cannot answer with the tools at hand, or an answer that
    invalidates the plan, is a `PLAN-DEFECT`, not a judgment call.
-3. Implement per the plan, including tests for the changed behaviour. On retry, fix
+3. Implement per the plan, including tests for the changed behaviour — at minimum
+   every criterion the plan's Verification map assigns to the test tier. On retry, fix
    the findings at root cause, not symptom. A step the plan conditions on a probe
    result runs only as `probes.md` answers it — never on assumption.
    On any later attempt — loop retry or post-re-plan — the prior attempt's diff

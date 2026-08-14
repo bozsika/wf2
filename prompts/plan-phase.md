@@ -14,6 +14,14 @@ project `plan_topics` (extra required sections).
    - **Execution order** — dependency-ordered steps.
    - **Edge cases & error handling** — enumerated, each with intended behaviour.
    - One additional section per `plan_topics` entry (e.g. **Localization**).
+   - **Verification map** — one line per success criterion: the cheapest tier
+     that fully tests it. Tiers, in order: (1) an automated test implement
+     writes, (2) a headless read — model/config dump, contract check, query,
+     (3) the project's scripted harness, (4) interactive tooling (live
+     browser/app driving). Assign tier 4 only with a one-line reason naming
+     the interaction no lower tier can express; the verify phase executes
+     these assignments instead of re-deriving strategy, so a criterion mapped
+     to tier 1 is settled by the test suite and never re-driven by hand.
    - **Probes** — only when rule 5 applies: the same probe questions as your
      return's `PROBES:` lines, verbatim (the return is ephemeral; the plan
      file is what a resumed run still has).

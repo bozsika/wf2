@@ -32,8 +32,7 @@ overwrite.
         "auto_commit": false,
         "no_stops": false,
         "archive_dir": null,
-        "loop_limit": 3,
-        "agent_token_budget": 100000
+        "loop_limit": 3
       }
 
   `kb_dir` points commands at the KB tree; change it to reuse an existing
