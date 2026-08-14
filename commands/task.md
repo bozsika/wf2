@@ -84,7 +84,19 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 
 `MF phase-start --phase writeback`; dispatch:
 > Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`. Lessons (omit when you observed none): <lessons the orchestrator observed this run that the artifacts may not carry — one line each>.
-`MF phase-end --phase writeback --status pass --agent-tokens <n>`; then `MF set-status --run-dir "$RUN" --status done`.
+`MF phase-end --phase writeback --status pass --agent-tokens <n>`.
+
+**On-end hooks** (config `on_end` non-empty only — default `[]`, nothing runs):
+`MF phase-start --phase on-end`; dispatch one subagent (`phase_agents.writeback`) with every
+instruction in one go — they share the run's outcome, and re-reading it per instruction is the
+only cost of splitting them:
+> Carry out each instruction below against this finished run, then stop. Run dir: `$RUN`. Spec: `$RUN/spec.md`. Outcome artifacts — read only the ones an instruction actually needs, whichever exist: `$RUN/deviations.md`, `$RUN/verify.md`, `$RUN/escalation-answer.md`, `$RUN/review-<A>.md`. Report facts as the artifacts state them; never re-derive an outcome from the code, and change no file in the repo. Instructions: <config `on_end` entries verbatim, numbered>. Return ≤150 tokens: one line per instruction — what it did, or that it correctly did nothing.
+
+`MF phase-end --phase on-end` with its verdict. These hooks run downstream of already-shipped
+code: a rejected write is `--status fail` plus a report line, never a failed run and never a
+retry loop. A non-empty `on_end` **is** the standing authorization for those side effects.
+
+Then `MF set-status --run-dir "$RUN" --status done`.
 
 **Archive** (config `archive_dir` set only — default unset, runs stay in `.claude/wf/runs/`):
 `MF archive --run-dir "$RUN" --archive-dir <archive_dir>` — moves the written record
@@ -99,4 +111,4 @@ where `/wf:resume <run-id>` can still find them. Then **rebind `$RUN` to the pri
 
 ## Report
 
-Outcome, run dir, attempts used, KB docs written/rejected, the plugin version from `manifest.json`'s `wf` field when it ends `-dirty` or when any phase record carries its own `wf` (the plugin was edited mid-run, and the phases either side of it did not run the same system), and — unless auto-committed — a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3). When config `spec_source` names an issue tracker, remind the user (or do it if they've standing-authorized it) to transition the source ticket.
+Outcome, run dir, attempts used, KB docs written/rejected, the plugin version from `manifest.json`'s `wf` field when it ends `-dirty` or when any phase record carries its own `wf` (the plugin was edited mid-run, and the phases either side of it did not run the same system), and — unless auto-committed — a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3). What the on-end hooks did, one line each — or, when `on_end` is empty and `spec_source` names an issue tracker, a reminder to transition the source ticket by hand.

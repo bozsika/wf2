@@ -30,7 +30,9 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    (most simple runs do not): `MF phase-start --phase writeback`; follow
    `${CLAUDE_PLUGIN_ROOT}/prompts/writeback-phase.md` yourself (KB dir: `$KB`) — draft to
    `$RUN/writeback/`, run `wf_gate.py`; `MF phase-end --phase writeback --status pass`.
-6. `MF set-status --status done`, then the **Archive** step from `/wf:task` phase 7
+6. **On-end hooks** — the step from `/wf:task` phase 7 (config `on_end`), manifest calls included,
+   carried out inline rather than dispatched: a simple run's outcome is already in this context.
+7. `MF set-status --status done`, then the **Archive** step from `/wf:task` phase 7
    (config `archive_dir`). With config `auto_commit` true, stage via
    `python "$SCRIPTS/wf_tree.py" stage --run-dir "$RUN" --extra "$RUN"` and commit
    (subject from the spec title, project commit conventions).

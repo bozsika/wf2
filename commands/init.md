@@ -14,6 +14,7 @@ overwrite.
 
       {
         "spec_source": "manual",
+        "on_end": [],
         "kb_dir": ".claude/kb",
         "plan_topics": [],
         "phase_tools": { "research": [], "review": [], "verify": [] },
@@ -39,6 +40,15 @@ overwrite.
   project knowledge base instead of `.claude/kb` (folder names must still be
   ones `kb_check.py`'s `VALID_FOLDERS` recognizes). `phase_tools.review` may
   name a project review checklist doc the review phase must apply.
+  `on_end` (default `[]`, nothing runs) is a list of prose instructions one
+  subagent carries out once a run is written back, against the finished run's
+  artifacts — writing the outcome back to whatever tracker `spec_source` names,
+  notifying a channel, appending a changelog. Each entry names its own tool and
+  its own "do nothing when" condition; the workflow system knows no tracker and
+  no service, so this is where a project's ones live, and a non-empty list is
+  the standing authorization to act on them unattended. Hooks report on the run;
+  they never change the repo (that is what the phases before them are for), and
+  a hook that fails is reported, not retried — its run has already shipped.
   `auto_commit` true makes runs commit their own changes (per subtask on
   epics); false leaves everything for the user to review and commit.
   `no_stops` true makes escalations (except security findings) self-decided

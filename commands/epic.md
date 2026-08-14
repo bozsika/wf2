@@ -50,10 +50,10 @@ With `--user-verify`: after integrate-verify passes, `MF set-status --run-dir "$
 
 ## 4 — Writeback
 
-As `/wf:task` phase 7, once, over the whole epic — the writeback subagent reads all subtask artifacts. Then `MF set-status --status done`, then that phase's **Archive** step (config `archive_dir`) over the epic run dir — subtask records travel inside it, never as separate archive entries.
+As `/wf:task` phase 7, once, over the whole epic — the writeback subagent reads all subtask artifacts. Its **On-end hooks** step runs once too, at epic level and never per subtask, with the epic's outcome artifacts named in place of one task's: `$RUN/subtasks/*/deviations.md`, `$RUN/subtasks/*/verify.md`, `escalation-answer.md` at either depth, and `$RUN/integrate.md` (plus `re-integrate.md` when it exists) — the dispatch also names every subtask left `skipped`, since an instruction that reports what shipped needs to know what did not. Then `MF set-status --status done`, then that phase's **Archive** step (config `archive_dir`) over the epic run dir — subtask records travel inside it, never as separate archive entries.
 
 ## Report
 
-Per-subtask status table (n, title, status, attempts), skipped chains with the reason at the root, KB docs written/rejected, and a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3).
+Per-subtask status table (n, title, status, attempts), skipped chains with the reason at the root, KB docs written/rejected, what the on-end hooks did, and a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3).
 
 Read `manifest.json`'s `wf` field and any `wf` on a phase record. When the run-level value ends `-dirty`, or any phase carries its own, say so in one line: which phases ran which version, and that the plugin was edited outside version control while the epic was running. A long epic is exactly where a harness change slips in unnoticed, and the phases before and after it did not run the same system.

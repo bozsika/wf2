@@ -15,7 +15,9 @@ pipeline you are resuming, the `SCRIPTS`/`PROMPTS`/`MF` shorthand, and the
 
 Pipeline order (workflow `task`, and each epic subtask):
 retrieve → research (conditional) → plan (+ retrieval rerun) →
-[implement → review → verify → loop gate] × loop_limit → writeback.
+[implement → review → verify → loop gate] × loop_limit → writeback →
+on-end hooks (config `on_end`; nothing to resume when empty). An epic's hooks run
+once at epic level, never inside a resumed subtask.
 Phase prompts are in `$PROMPTS/*.md`, dispatched exactly as `/wf:task` describes;
 epic phases (`decompose`, subtask dispatch, `integrate-verify`, writeback) exactly
 as `/wf:epic` describes.
