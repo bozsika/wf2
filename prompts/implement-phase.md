@@ -21,6 +21,11 @@ review artifact named in your dispatch and the verify output carrying the findin
    `<run-dir>/probes.md`: each question, the command, its output, the answer.
    A question you cannot answer with the tools at hand, or an answer that
    invalidates the plan, is a `PLAN-DEFECT`, not a judgment call.
+   A probe tool named in your dispatch is the **only** path to a live app: with
+   none listed — or no `PROBES` lines at all — never boot the app or drive a
+   browser, and never exercise success criteria against a running instance.
+   Runtime verification is the verify phase's job; doing it here spends
+   implement-tier tokens on evidence the pipeline collects again anyway.
 3. Implement per the plan, including tests for the changed behaviour — at minimum
    every criterion the plan's Verification map assigns to the test tier. On retry, fix
    the findings at root cause, not symptom. A step the plan conditions on a probe

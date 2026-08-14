@@ -24,16 +24,17 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    re-run the same spec as `/wf:task`. A mis-sized fast lane fails over, not
    silently onward.
 4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --kind verification --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
-   Otherwise `MF phase-start --phase verify`, truncate the log once (`: > "$RUN/verify.log"`),
-   then run each `verify_commands` entry as `<cmd> >> "$RUN/verify.log" 2>&1`; exit codes decide. Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
+   Otherwise `MF phase-start --phase verify`, then one call — never per-entry round-trips:
+   `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` (writes `verify.log`, fail-fast, runs
+   config `verify_teardown` on every path; the `pass` field decides; maximum Bash timeout —
+   it contains the build). Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
 5. **Writeback** — only if the run surfaced knowledge the code cannot express
    (most simple runs do not): `MF phase-start --phase writeback`; follow
    `${CLAUDE_PLUGIN_ROOT}/prompts/writeback-phase.md` yourself (KB dir: `$KB`) — draft to
    `$RUN/writeback/`, run `wf_gate.py`; `MF phase-end --phase writeback --status pass`.
 6. **On-end hooks** — the step from `/wf:task` phase 7 (config `on_end`), manifest calls included,
    carried out inline rather than dispatched: a simple run's outcome is already in this context.
-7. `MF set-status --status done`, then the **Archive** step from `/wf:task` phase 7
-   (config `archive_dir`). With config `auto_commit` true, stage via
-   `python "$SCRIPTS/wf_tree.py" stage --run-dir "$RUN" --extra "$RUN"` and commit
-   (subject from the spec title, project commit conventions).
+7. `MF set-status --status done`, then `/wf:task` phase 7's **Stage → Archive → Commit**
+   steps in that order (config `auto_commit` / `archive_dir`) — stage before archive:
+   archive deletes the tree baseline and `stage` refuses to run without one.
    One-paragraph report.

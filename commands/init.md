@@ -29,6 +29,7 @@ overwrite.
           "writeback": "wf-cheap"
         },
         "verify_commands": [],
+        "verify_teardown": [],
         "auto_commit": false,
         "no_stops": false,
         "archive_dir": null,
@@ -48,6 +49,9 @@ overwrite.
   the standing authorization to act on them unattended. Hooks report on the run;
   they never change the repo (that is what the phases before them are for), and
   a hook that fails is reported, not retried — its run has already shipped.
+  `verify_teardown` entries run after every verify sweep (`wf_verify.py`),
+  pass or fail, exit codes ignored — put host/process cleanup here so teardown
+  is a script guarantee rather than agent discipline.
   `auto_commit` true makes runs commit their own changes (per subtask on
   epics); false leaves everything for the user to review and commit.
   `no_stops` true makes escalations (except security findings) self-decided
@@ -106,8 +110,14 @@ overwrite.
         paths: ["src/auth/**"]
         keywords: [session, token, refresh, login]
       refs: ["src/auth/session.ts"]
+      phases: [implement, review]
       ---
       Dense technical body.
+
+      phases: (optional) names the loop phases the doc serves — implement,
+      review, verify. Selected docs ride in context on every call of each
+      listed phase's dispatches; a doc without the key rides them all. Tag
+      docs that serve specific phases only.
 
 Then sanity-run:
 `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_retrieve.py" --kb-dir .claude/kb --task-text smoke`

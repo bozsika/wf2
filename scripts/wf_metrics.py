@@ -42,8 +42,8 @@ def report(manifests, token_budget=100000):
     def toks(m):
         return sum(p.get("agent_tokens") or 0 for p in m.get("phases", []))
 
-    per_phase, violations, wall_run = {}, [], []
-    retry_spend = first_spend = 0
+    per_phase, per_agent, violations, wall_run = {}, {}, [], []
+    retry_spend = first_spend = agent_unstamped = 0
     for m in manifests:
         # run wall-clock = sum of phase durations (active time); gaps between
         # phases -- notably waiting_user, i.e. user think-time -- are excluded
@@ -54,6 +54,17 @@ def report(manifests, token_budget=100000):
                 retry_spend += t
             else:
                 first_spend += t
+            # phase-start --agent stamps which agent ran the phase; unstamped
+            # records predate the stamp and are counted so shares stay honest.
+            if p.get("agent"):
+                ag = per_agent.setdefault(p["agent"],
+                                          {"phases": 0, "tokens": 0, "retry_tokens": 0})
+                ag["phases"] += 1
+                ag["tokens"] += t
+                if p.get("attempt", 1) > 1:
+                    ag["retry_tokens"] += t
+            else:
+                agent_unstamped += 1
             st = per_phase.setdefault(p["phase"], {"tokens": 0, "count": 0, "wall_s": 0.0})
             st["tokens"] += t
             st["count"] += 1
@@ -111,6 +122,7 @@ def report(manifests, token_budget=100000):
             "total": total, "avg_per_run": round(total / n),
             "retry_spend": retry_spend, "first_attempt_spend": first_spend,
             "per_phase": per_phase, "by_status": by_status, "by_workflow": by_workflow,
+            "per_agent": per_agent, "agent_unstamped_phases": agent_unstamped,
             "escalated": {"runs": len(esc), "tokens": esc_tokens,
                           "avg_tokens": round(esc_tokens / len(esc)) if esc else None},
         },
@@ -148,7 +160,7 @@ def selftest():
             "kb": {"docs": ["a"], "coverage": "matched", "bytes": 1000},
             "phases": [
                 {"phase": "implement", "attempt": 1, "status": "pass",
-                 "agent_tokens": 1000,
+                 "agent_tokens": 1000, "agent": "wf-phase",
                  "started": "2026-08-07T10:00:00+00:00", "ended": "2026-08-07T10:05:00+00:00"}],
             "escalations": [], "verification_source": "auto"})
         # 20-min gap between phases (a waiting_user stretch): run wall-clock must
@@ -162,7 +174,7 @@ def selftest():
                  "started": "2026-08-07T10:00:00+00:00", "ended": "2026-08-07T10:10:00+00:00"},
                 # the plugin was edited, and left uncommitted, between the two phases
                 {"phase": "implement", "attempt": 2, "status": "fail",
-                 "agent_tokens": 3000, "wf": "def5678-dirty",
+                 "agent_tokens": 3000, "wf": "def5678-dirty", "agent": "wf-phase",
                  "started": "2026-08-07T10:30:00+00:00", "ended": "2026-08-07T10:40:00+00:00"}],
             "escalations": [{"phase": "review", "reason": "plan wrong"}],
             "verification_source": "user"})
@@ -232,6 +244,12 @@ def selftest():
         assert r["tokens"]["retry_spend"] == 4000, r["tokens"]["retry_spend"]
         assert r["tokens"]["first_attempt_spend"] == 202300, r["tokens"]["first_attempt_spend"]
         assert r["tokens"]["total"] == 206300, r["tokens"]["total"]  # r6 null -> 0
+
+        # per-agent: r1 (1000, attempt 1) + r2 implement (3000, attempt 2) are
+        # stamped wf-phase; every other phase record predates the stamp.
+        assert r["tokens"]["per_agent"] == {"wf-phase": {
+            "phases": 2, "tokens": 4000, "retry_tokens": 3000}}, r["tokens"]["per_agent"]
+        assert r["tokens"]["agent_unstamped_phases"] == 6, r["tokens"]
 
         # subtask r3 (workflow "task", nested) counts under "epic" tokens, not runs
         assert r["tokens"]["by_workflow"]["task"] == {

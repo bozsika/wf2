@@ -24,9 +24,15 @@ Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB d
      paths: ["src/…/**"]
      keywords: [a, b]
    refs: ["path/to/file.ts#symbol"]
+   phases: [implement, review]
    verified: <today, YYYY-MM-DD>
    ---
    Inline `[a, b]` lists only. Body ≤150 lines, dense, no filler.
+   `phases:` names the loop phases the doc serves (implement, review, verify) —
+   selected docs ride in context on every call of every dispatch of each listed
+   phase, and a doc without the key rides them all, so tag every doc that serves
+   specific phases only (a review check, a verify-harness note). Omit the key
+   only when the doc genuinely belongs everywhere.
    Keywords route retrieval against *spec text*: write them in every language the
    project's specs arrive in (e.g. English + Hungarian stems when tickets are
    Hungarian) — match what sibling docs do. Keywords ≥5 chars match as word

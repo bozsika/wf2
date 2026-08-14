@@ -15,7 +15,8 @@ description: Report metrics over all workflow runs
    making 250 calls outweighs a huge-context phase making 60.
 3. Render both JSONs as short tables: rates; token spend (total, retry vs
    first-attempt, per phase, per workflow — epic subtask spend rolls up under
-   epic — by status, and escalated runs); KB pull volume; wall-clock per run and
+   epic — per agent (stamped phases only; name the unstamped count), by status,
+   and escalated runs); KB pull volume; wall-clock per run and
    phase (active phase time; waiting_user gaps excluded); traffic per phase
    (api_calls, output, cache read/write) with the worst call-count offenders named.
 4. Add the reading, one line each, only where the signal is nonzero:

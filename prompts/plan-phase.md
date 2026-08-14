@@ -67,4 +67,8 @@ Return (≤300 tokens): `PLANNED`, the plan path, and the complete list of files
 be created or modified (this list drives a KB retrieval rerun — omit nothing);
 plus, when rule 5 applies, `PROBES:` with one line per assumption —
 the question and how to answer it empirically.
+When the Verification map assigns **every** criterion to tier 1 (settled by the
+test suite inside `verify_commands`), add the line `VERIFY: commands-only` — the
+orchestrator then runs the command sweep itself instead of dispatching a verify
+subagent. Any criterion at tier 2 or above means omit the line entirely.
 Or `BLOCKED: <question>`.

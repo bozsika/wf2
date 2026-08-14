@@ -53,11 +53,16 @@ def write_baseline(run_dir):
 
 
 def compute_changed(run_dir):
-    base_lines = []
     bp = os.path.join(run_dir, BASELINE)
-    if os.path.exists(bp):
-        with open(bp, encoding="utf-8") as f:
-            base_lines = f.read().splitlines()
+    if not os.path.exists(bp):
+        # Without the baseline the base set is empty and every dirty path in the
+        # repo counts as this run's work -- the sweeping `git add` this tool
+        # exists to prevent. Archive deletes the baseline, so stage/changed must
+        # run against the original run dir, before archive.
+        raise SystemExit("no %s in %s -- refusing to treat all repo dirt as run work"
+                         % (BASELINE, run_dir))
+    with open(bp, encoding="utf-8") as f:
+        base_lines = f.read().splitlines()
     base = set(paths_of(base_lines, both_sides=True))
 
     def pre_dirty(p):
@@ -85,13 +90,18 @@ def cmd_changed(a):
 def cmd_tree_hash(a):
     """Content hash of the working tree via a throwaway index: stable across a
     commit (HEAD moves, the materialized tree does not), which is exactly the
-    'compare content, not commits' check the epic skip rule needs."""
+    'compare content, not commits' check the epic skip rule needs. Workflow
+    bookkeeping (`.claude/wf`: manifests, verify logs, smoke state) is excluded --
+    the manifest is written between recording a hash and comparing against it
+    (including by the very call that stores the hash), so including it would make
+    every comparison unequal and the skip rule dead code."""
     fd, tmp = tempfile.mkstemp(prefix="wfidx")
     os.close(fd)
     os.unlink(tmp)  # git refuses a zero-byte index file; absent is fine
     env = dict(os.environ, GIT_INDEX_FILE=tmp)
     try:
         git("add", "-A", env=env)  # empty index + add -A = full worktree snapshot
+        git("rm", "--cached", "-r", "-q", "--ignore-unmatch", ".claude/wf", env=env)
         print(git("write-tree", env=env).strip())
     finally:
         if os.path.exists(tmp):
@@ -160,6 +170,12 @@ def selftest():
             subprocess.run(["git", "add", "-A"], check=True)
             subprocess.run(["git", "commit", "-qm", "mid"], check=True)
             assert th() == h1, "a commit moves HEAD, not content"
+            # Bookkeeping writes (manifest updates, verify logs) must not move
+            # the hash -- the epic skip rule compares across exactly such writes.
+            os.makedirs(os.path.join(".claude", "wf", "runs", "e1"))
+            with open(os.path.join(".claude", "wf", "runs", "e1", "manifest.json"), "w") as f:
+                f.write("{}")
+            assert th() == h1, "a .claude/wf write must not change the hash"
             with open("runfile.txt", "w") as f:
                 f.write("y\n")
             assert th() != h1, "a content edit must change the hash"
@@ -185,6 +201,14 @@ def selftest():
             write_baseline(run3)
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["stage", "--run-dir", run3])
+
+            # a run dir without a baseline (e.g. already archived) must refuse,
+            # not stage every dirty path in the repo.
+            try:
+                compute_changed(os.path.join(td, "no-such-run"))
+                assert False, "missing baseline must refuse"
+            except SystemExit as e:
+                assert BASELINE in str(e)
         finally:
             os.chdir(cwd)
     print("wf_tree selftest OK")

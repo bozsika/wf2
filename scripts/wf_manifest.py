@@ -152,6 +152,10 @@ def cmd_phase_start(a):
     m = load(a.run_dir)
     rec = {"phase": a.phase, "attempt": a.attempt, "status": "running",
            "agent_tokens": None, "artifact": None, "started": now(), "ended": None}
+    # Which agent (model/effort) ran the phase: without it, metrics cannot say
+    # whether an expensive agent buys first-attempt passes.
+    if a.agent:
+        rec["agent"] = a.agent
     # Only a deviation is worth recording: the run-level version already answers the common
     # case, and stamping every phase with the same string buries the one that differs.
     version = wf_version()
@@ -227,6 +231,11 @@ def cmd_add_escalation(a):
 def cmd_set_verification(a):
     m = load(a.run_dir)
     m["verification_source"] = a.source
+    # Content hash of the working tree at verify-pass time (wf_tree.py tree-hash).
+    # The epic integrate-verify skip rule compares against it; storing it here is
+    # what lets the comparison survive a crash or resume.
+    if a.tree_hash:
+        m["verification_tree_hash"] = a.tree_hash
     save(a.run_dir, m)
 
 
@@ -248,6 +257,38 @@ def cmd_set_subtask(a):
     else:
         raise SystemExit("no subtask %d" % a.n)
     save(a.run_dir, m)
+
+
+def cmd_next_ready(a):
+    """The epic dispatch rule, scripted: ready = pending whose deps are all done;
+    dispatch the lowest n. Graph walking was model-side set arithmetic."""
+    subs = load(a.run_dir).get("subtasks") or []
+    done = {s["n"] for s in subs if s["status"] == "done"}
+    ready = sorted(s["n"] for s in subs
+                   if s["status"] == "pending" and all(d in done for d in s["deps"]))
+    print(json.dumps({"next": ready[0] if ready else None, "ready": ready,
+                      "pending": sorted(s["n"] for s in subs if s["status"] == "pending")}))
+
+
+def cmd_skip_cascade(a):
+    """Skip subtask n and every transitive dependent that has not already run.
+    Done subtasks are never touched; the skipped list is printed for the report."""
+    m = load(a.run_dir)
+    subs = m.get("subtasks") or []
+    if not any(s["n"] == a.n for s in subs):
+        raise SystemExit("no subtask %d" % a.n)
+    skipped, frontier = [], {a.n}
+    while frontier:
+        n = frontier.pop()
+        for s in subs:
+            if s["n"] == n and s["status"] != "done":
+                if s["status"] != "skipped":
+                    s["status"] = "skipped"
+                    skipped.append(n)
+                frontier.update(d["n"] for d in subs
+                                if n in d["deps"] and d["status"] not in ("done", "skipped"))
+    save(a.run_dir, m)
+    print(json.dumps({"skipped": sorted(skipped)}))
 
 
 def cmd_read(a):
@@ -307,12 +348,54 @@ def selftest():
         assert load(run)["escalations"][0]["phase"] == "review"
         main(["set-verification", "--run-dir", run, "--source", "user"])
         assert load(run)["verification_source"] == "user"
+        main(["set-verification", "--run-dir", run, "--source", "auto", "--tree-hash", "cafe12"])
+        assert load(run)["verification_tree_hash"] == "cafe12"
+
+        # phase-start --agent stamps the record; omitted, the key is absent.
+        main(["phase-start", "--run-dir", run, "--phase", "verify", "--attempt", "1",
+              "--agent", "wf-cheap"])
+        assert load(run)["phases"][-1]["agent"] == "wf-cheap"
+        assert "agent" not in load(run)["phases"][0]
+
         graph = os.path.join(td, "graph.json")
         with open(graph, "w", encoding="utf-8") as f:
             json.dump({"subtasks": [{"n": 1, "spec": "subtasks/1/spec.md", "deps": []}]}, f)
         main(["init-subtasks", "--run-dir", run, "--graph", graph])
         main(["set-subtask", "--run-dir", run, "--n", "1", "--status", "done"])
         assert load(run)["subtasks"][0]["status"] == "done"
+
+        # next-ready / skip-cascade: the epic graph walk, scripted.
+        # 1 done; 2 depends on 1 (ready); 3 depends on 2; 4 independent; 5 depends on 3.
+        graph2 = os.path.join(td, "graph2.json")
+        with open(graph2, "w", encoding="utf-8") as f:
+            json.dump({"subtasks": [
+                {"n": 1, "spec": "subtasks/1/spec.md", "deps": []},
+                {"n": 2, "spec": "subtasks/2/spec.md", "deps": [1]},
+                {"n": 3, "spec": "subtasks/3/spec.md", "deps": [2]},
+                {"n": 4, "spec": "subtasks/4/spec.md", "deps": []},
+                {"n": 5, "spec": "subtasks/5/spec.md", "deps": [3]}]}, f)
+        main(["init-subtasks", "--run-dir", run, "--graph", graph2])
+        main(["set-subtask", "--run-dir", run, "--n", "1", "--status", "done"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            main(["next-ready", "--run-dir", run])
+        nr = json.loads(buf.getvalue())
+        assert nr["next"] == 2 and nr["ready"] == [2, 4], nr
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            main(["skip-cascade", "--run-dir", run, "--n", "2"])
+        assert json.loads(buf.getvalue())["skipped"] == [2, 3, 5], "transitive dependents skip"
+        statuses = {s["n"]: s["status"] for s in load(run)["subtasks"]}
+        assert statuses == {1: "done", 2: "skipped", 3: "skipped", 4: "pending", 5: "skipped"}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            main(["next-ready", "--run-dir", run])
+        assert json.loads(buf.getvalue())["next"] == 4
+        try:
+            main(["skip-cascade", "--run-dir", run, "--n", "99"])
+            assert False, "skip-cascade must refuse an unknown n"
+        except SystemExit as e:
+            assert "no subtask" in str(e)
 
         # Test read --field with dotted path
         buf = io.StringIO()
@@ -507,7 +590,8 @@ def main(argv=None):
         ("--loop-limit", {"type": int, "default": 3}),
         ("--user-verify", {"action": "store_true"}))
     add("phase-start", cmd_phase_start,
-        ("--phase", {"required": True}), ("--attempt", {"type": int, "default": 1}))
+        ("--phase", {"required": True}), ("--attempt", {"type": int, "default": 1}),
+        ("--agent", {"help": "the phase_agents agent this phase is dispatched with"}))
     add("phase-end", cmd_phase_end,
         ("--phase", {"required": True}), ("--attempt", {"type": int, "default": 1}),
         ("--status", {"required": True, "choices": ["pass", "fail"]}),
@@ -535,11 +619,14 @@ def main(argv=None):
     add("add-escalation", cmd_add_escalation,
         ("--phase", {"required": True}), ("--reason", {"required": True}))
     add("set-verification", cmd_set_verification,
-        ("--source", {"required": True, "choices": ["auto", "user"]}))
+        ("--source", {"required": True, "choices": ["auto", "user"]}),
+        ("--tree-hash", {"help": "wf_tree.py tree-hash at verify-pass time (epic skip rule)"}))
     add("init-subtasks", cmd_init_subtasks, ("--graph", {"required": True}))
     add("set-subtask", cmd_set_subtask,
         ("--n", {"type": int, "required": True}),
         ("--status", {"required": True, "choices": ["pending", "running", "done", "skipped"]}))
+    add("next-ready", cmd_next_ready)
+    add("skip-cascade", cmd_skip_cascade, ("--n", {"type": int, "required": True}))
     add("read", cmd_read, ("--field", {}))
 
     args = ap.parse_args(argv)

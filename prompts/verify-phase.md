@@ -5,18 +5,23 @@ names tools beyond plain commands (e.g. Unity MCP, browser automation), and for
 epic integrate-verify.
 
 Inputs: spec path (or epic spec + subtask specs for integrate-verify), run dir,
-`verify_commands`, `phase_tools.verify` tool list, output file name
+the sweep command (one call that runs every `verify_commands` entry), the run's
+review artifacts, `phase_tools.verify` tool list, output file name
 (`verify.md`, or `integrate.md` for integrate-verify), attempt number.
 
-**On attempt > 1, delta-verify.** Read the prior artifact first. Rerun every
-`verify_commands` entry — exit codes are cheap and the tree changed. But re-drive
+**On attempt > 1, delta-verify.** Read the prior artifact first. Rerun the
+sweep — exit codes are cheap and the tree changed. But re-drive
 tooling (UI, probes) only for criteria that failed last attempt plus criteria the
 fix plausibly disturbs; carry the prior artifact's other passing verdicts forward,
 marked `pass (carried from attempt <n>)`. Cleared ground stays cleared, new ground
 does not — "did the fix disturb this" is a judgment you make per criterion, not a
 reason to re-drive everything.
 
-1. Run every entry in `verify_commands`; capture exit codes.
+1. Run the sweep command named in your dispatch — one call; it writes the log,
+   is fail-fast, runs the configured teardown on every path, and prints
+   per-command exit codes. Never re-run entries one by one (each tool round-trip
+   re-sends your whole context). It contains the build: give it the maximum
+   Bash timeout or run it in background.
 2. Use the listed project tools to exercise the expected behaviour from the spec's
    success criteria — verify what the commands cannot.
 3. For integrate-verify: exercise the interfaces *between* subtask outputs; a
@@ -25,8 +30,9 @@ reason to re-drive everything.
    **Every** success criterion gets a verdict — pass, fail, or skipped with a
    concrete tooling reason. A criterion with no entry, or a skip with a vague
    reason, makes the phase result `FAIL` — silence is how a criterion gets
-   quietly dropped. Subtask review artifacts may carry a `## Deferred checks`
-   heading — for integrate-verify those are success criteria too; collect and
+   quietly dropped. The review artifacts named in your dispatch (`review-*.md`
+   for a task run, the subtask review artifacts for integrate-verify) may carry
+   a `## Deferred checks` heading — those are success criteria too; collect and
    verdict them the same way.
 
 **Cheapest tier first (binding).** The plan's **Verification map** already

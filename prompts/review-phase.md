@@ -8,6 +8,13 @@ optionally project review tools (from `phase_tools.review` — e.g. a project
 checklist doc: read it and apply every check it makes applicable to this diff).
 Inspect the actual changes with `git diff` and by reading the files.
 
+**Static evidence only (binding).** Your evidence is the diff, the files, the KB
+docs, and the tests as code. Never boot the app, run the test suite, or drive a
+browser — having Bash is not having those tools: runtime evidence belongs to the
+verify phase that runs right after you, and every runtime question goes under
+`## Deferred checks` instead. A review that drives the UI pays the verify
+phase's cost twice, at review-tier prices.
+
 Checklist — every dimension, findings with file:line:
 
 1. **Correctness vs spec** — are the success criteria actually met?
@@ -47,6 +54,11 @@ Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
 findings. Tag each finding with the KB doc path(s) it rests on — from the docs
 you were given only — or `none`; the retrying implementer reads these to know
 which docs matter to the fix.
+
+A `PASS` return ends with one extra line — `Deferred: none`, or `Deferred: <n>`
+when the artifact carries a `## Deferred checks` heading. The orchestrator skips
+the verify subagent only on an explicit `Deferred: none`; omitting the line
+costs a dispatch, a wrong `none` retires the deferred checks unexamined.
 
 Return (≤300 tokens): `PASS`, or `FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,

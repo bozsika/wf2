@@ -29,8 +29,9 @@ Branch on `status`:
 
 - **running** (crash): find the last phase record. If its `status` is `"running"`,
   re-run that phase with the same attempt number; otherwise continue with the next
-  phase in pipeline order. Epic: also read `subtasks`; resume every unfinished
-  subtask the same way, then continue the epic sequence.
+  phase in pipeline order. Epic: also read `subtasks`; resume the in-flight subtask
+  the same way, then continue dispatching via `MF next-ready` exactly as `/wf:epic`
+  §2 describes — never hand-pick a pending subtask; readiness is the script's call.
 - **waiting_user**: show `waiting.question` and ask the user now. Branch on
   `waiting.kind` (never on the `escalations` list — it is append-only history).
   - `waiting.kind` = **escalation**: save the answer to `$RUN/escalation-answer.md`,

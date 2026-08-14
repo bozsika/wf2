@@ -131,6 +131,35 @@ def restrict(doc_paths, phase):
     return {"docs": docs, "missing": missing}
 
 
+def select_default(docs, cap=8):
+    """Mechanical default selection over scored candidates: path_hit docs are
+    protected (dropped last, and only to hold the cap), the rest fill by the
+    existing score order. The caller's remaining job is judgment only -- veto or
+    add by description. Dropped path_hits are surfaced so the report can name
+    them instead of a silent drop losing a failure-mode doc."""
+    hits = [d for d in docs if d["path_hit"]]
+    rest = [d for d in docs if not d["path_hit"]]
+    sel = (hits + rest)[:cap]
+    return {"default_selection": [d["path"] for d in sel],
+            "dropped_path_hits": [d["path"] for d in hits if d not in sel]}
+
+
+def narrow(kb_line, appended):
+    """The loop gate's retry doc lists, scripted. The review `KB:` line rides
+    as-is into both phases (the reviewer's explicit call beats the `phases:`
+    slice); newly appended docs filter per phase. Missing files are reported,
+    never silently included."""
+    toks = kb_line.replace(",", " ").split()
+    explicit = [] if [t.lower() for t in toks] in ([], ["none"]) else [norm(t) for t in toks]
+    out = {"explicit_missing": [p for p in explicit if not os.path.isfile(p)]}
+    explicit = [p for p in explicit if os.path.isfile(p)]
+    for ph in ("implement", "review"):
+        r = restrict(appended, ph)
+        out["appended_missing"] = r["missing"]
+        out[ph] = explicit + [p for p in r["docs"] if p not in explicit]
+    return out
+
+
 def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
     scored = []
     for root, _dirs, files in os.walk(kb_dir):
@@ -268,6 +297,29 @@ def selftest():
         r = restrict([tagged], "review")
         assert r["docs"] == [norm(tagged)]
         assert restrict([tagged, untagged], None)["docs"] == [norm(tagged), norm(untagged)]
+
+        # select_default: path_hits protected past the cap, drops surfaced.
+        def cand(path, score, hit):
+            return {"path": path, "score": score, "path_hit": hit}
+        docs = [cand("h1", 9, True), cand("n1", 8, False), cand("n2", 7, False),
+                cand("h2", 1, True)]
+        s = select_default(docs, cap=3)
+        assert s["default_selection"] == ["h1", "h2", "n1"], s
+        assert s["dropped_path_hits"] == [], s
+        s = select_default([cand("h%d" % i, 9 - i, True) for i in range(5)], cap=3)
+        assert s["default_selection"] == ["h0", "h1", "h2"], s
+        assert s["dropped_path_hits"] == ["h3", "h4"], "over-cap path_hit drops are named"
+
+        # narrow: KB line rides as-is into both phases; appended docs filter per
+        # phase; 'none' means empty; missing files are reported, not included.
+        s = narrow("none", [tagged, untagged])
+        assert s["implement"] == [norm(untagged)], s  # reviewonly drops for implement
+        assert s["review"] == [norm(tagged), norm(untagged)], s
+        s = narrow("%s, %s" % (tagged, os.path.join(td, "gone.md")), [untagged])
+        assert s["implement"] == [norm(tagged), norm(untagged)], \
+            "an explicit KB-line doc beats its own phases: slice"
+        assert s["explicit_missing"] == [norm(os.path.join(td, "gone.md"))], s
+        assert narrow("NONE", [])["implement"] == []
     print("kb_retrieve selftest OK")
 
 
@@ -284,10 +336,22 @@ def main(argv=None):
     ap.add_argument("--restrict-to", nargs="*",
                     help="already-selected doc paths: skip scan and scoring, output "
                          "the subset wanted by --phase")
+    ap.add_argument("--select", action="store_true",
+                    help="add a mechanical default selection (path_hits protected, "
+                         "capped at 8) and the dropped-path_hit list to the output")
+    ap.add_argument("--kb-line",
+                    help="narrow mode: the review return's `KB:` line content "
+                         "('none' or doc paths); with --appended, outputs the "
+                         "per-phase retry doc lists")
+    ap.add_argument("--appended", nargs="*", default=[],
+                    help="narrow mode: docs newly appended by the failure retrieval rerun")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
+        return
+    if args.kb_line is not None:
+        print(json.dumps(narrow(args.kb_line, args.appended), indent=2))
         return
     if args.restrict_to is not None:
         print(json.dumps(restrict(args.restrict_to, args.phase), indent=2))
@@ -299,8 +363,10 @@ def main(argv=None):
     if not os.path.isdir(args.kb_dir):
         print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
         return
-    print(json.dumps(retrieve(args.kb_dir, text, args.paths, args.top_n, args.phase),
-                     indent=2))
+    out = retrieve(args.kb_dir, text, args.paths, args.top_n, args.phase)
+    if args.select:
+        out.update(select_default(out["docs"]))
+    print(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":
