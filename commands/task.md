@@ -71,9 +71,23 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 
 **5 Verify** —
 - With `--user-verify`: skip all automation. `MF set-status --run-dir "$RUN" --status waiting_user --kind verification --question "<what the user should check>" --context "<run-id>"`. Tell the user what to test and to answer via `/wf:resume <run-id>`. **Stop here.** The user's answer is the verdict.
-- Otherwise: `MF phase-start --phase verify --attempt A`. The command sweep is always one call, never per-entry Bash round-trips: `SWEEP` = `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` — truncates and writes `$RUN/verify.log`, fail-fast, runs config `verify_teardown` on every path, prints per-command exit codes; the `pass` field decides — do not read the log. It contains the build: give it the maximum Bash timeout or run it in background.
+- Otherwise: `MF phase-start --phase verify --attempt A`. The command sweep is always one call, never per-entry Bash round-trips: `SWEEP` = `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` — truncates and writes `$RUN/verify.log`, fail-fast, runs config `verify_teardown` on every path, prints per-command exit codes; the `pass` field decides — do not read the log. It contains the build: when you run it yourself, give it the maximum Bash timeout or run it in background; a subagent runs it foreground with the maximum explicit timeout only (its prompt carries the backgrounding ban).
   - Run `SWEEP` yourself (no subagent) when `phase_tools.verify` is empty, **or** when — on attempt 1 only — the plan return carried `VERIFY: commands-only` and the review `PASS` return carried `Deferred: none`: every criterion is then settled by the sweep, and a subagent would only re-derive that. On A > 1 always dispatch — an earlier attempt's review artifact can carry `## Deferred checks` that only the verify subagent reads, and a later attempt's `Deferred: none` speaks for its own artifact alone. Either condition absent (or either line missing), dispatch.
   - Otherwise dispatch a subagent with `$PROMPTS/verify-phase.md` (it writes `$RUN/verify.md`): pass the `SWEEP` command, Attempt: A, the review artifacts `$RUN/review-*.md` (their `## Deferred checks` are success criteria too), and tools: <config `phase_tools.verify`>; the prior `$RUN/verify.md` is its delta baseline on A > 1.
+  - A `DRIVE-REQUIRED` return means a criterion needs a live drive no subagent can run (a
+    backgrounded command's result never reaches the subagent that launched it). Still inside this
+    phase — no extra `phase-start`/`phase-end`: run the returned commands **yourself, in order**
+    (background is fine here — completion notifications do reach you; this is scripted execution
+    like SWEEP, not phase work), capture each `RESULT_JSON` line and screenshot paths into
+    `$RUN/drive-results.txt`, run the teardown commands the return listed plus config
+    `verify_teardown`, then dispatch a **fresh** verify subagent (same prompt, same Attempt A) with
+    one addition: "Drive results: `$RUN/drive-results.txt` — judge them against the `## Drive
+    required` criteria in `$RUN/verify.md` and finalize that artifact; do not re-run the sweep or
+    the drive." Its `PASS`/`FAIL` is the phase verdict. A second `DRIVE-REQUIRED` from the judge is
+    a `FAIL` — never loop the drive.
+  - Whenever a verify dispatch ends without a usable verdict (no return, no artifact, or
+    `BLOCKED`), run config `verify_teardown` yourself before anything else — a stalled subagent
+    leaves its host running, and orphaned hosts lock the binaries every later build needs.
 
   `MF phase-end` accordingly; on pass, `MF set-verification --run-dir "$RUN" --source auto --tree-hash <the output of `python "$SCRIPTS/wf_tree.py" tree-hash`>` (the hash is what lets an epic's integrate-verify skip a provably redundant re-sweep). A `BLOCKED` return escalates per the loop gate — verify is where "no tooling here can answer this" surfaces, and re-looping cannot conjure the tooling.
 

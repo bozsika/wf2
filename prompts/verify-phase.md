@@ -21,7 +21,7 @@ reason to re-drive everything.
    is fail-fast, runs the configured teardown on every path, and prints
    per-command exit codes. Never re-run entries one by one (each tool round-trip
    re-sends your whole context). It contains the build: give it the maximum
-   Bash timeout or run it in background.
+   explicit Bash timeout — never background it (see the backgrounding rule below).
 2. Use the listed project tools to exercise the expected behaviour from the spec's
    success criteria — verify what the commands cannot.
 3. For integrate-verify: exercise the interfaces *between* subtask outputs; a
@@ -47,6 +47,25 @@ names the tier that answered it. The browser is reserved for what only a
 rendered app can show: live behaviour, user-visible flow, editor state.
 Driving the UI to read a fact a dump already carries is this phase's main cost
 multiplier.
+
+**No backgrounding, ever (binding).** You are a subagent: a backgrounded command's
+completion notification is delivered to the main session, never to you — waiting for
+it parks your dispatch forever, and three stalled dispatches cost more than the run.
+So: never pass `run_in_background`, and never end a step "waiting" or "standing by"
+for any notification. Run long commands foreground with the maximum explicit Bash
+timeout. If the harness auto-backgrounds a command anyway (it hit its timeout), do
+not wait — poll its output with the output-reading tool if one is available, and if
+you cannot retrieve a result within one or two polls, run the teardown commands you
+were given and return the escalation below. A command that cannot fit in one
+maximum-timeout foreground call (a host boot plus a browser drive, typically) is not
+yours to run: author whatever spec/input file the project's scripted harness needs,
+run the cheap static prechecks on it, write the artifact with every headless verdict
+filled in and a `## Drive required` section listing the outstanding criteria and the
+exact commands (including teardown), and return
+`DRIVE-REQUIRED: <spec path> — <one line per command>`. The orchestrator runs the
+drive (background notifications do reach it) and dispatches a fresh judge with the
+results. Parking is the one forbidden outcome: any dead end here returns
+`DRIVE-REQUIRED`, `FAIL`, or `BLOCKED` within seconds — never silence.
 
 **Interactive tooling hygiene (binding).** Prefer the project's scripted
 harness (one command, one result) over per-action tool round-trips. Where
@@ -91,7 +110,8 @@ query you ran and what came back. A skip justified by tooling that was never
 actually searched for is a false skip, and it is worse than a `FAIL`: it retires
 a success criterion on a premise nobody checked.
 
-Return (≤300 tokens): `PASS`, `FAIL: <what failed, one line each>`, or
+Return (≤300 tokens): `PASS`, `FAIL: <what failed, one line each>`,
+`DRIVE-REQUIRED: <spec path> — <commands>` (per the backgrounding rule), or
 `BLOCKED: <question>` when what you found needs a human decision rather than
 another implement attempt — a missing test harness, an environment gap, a
 criterion no tooling here can reach. A re-loop has no more of those than the last
