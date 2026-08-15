@@ -14,10 +14,28 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 
 PHASE_RE = re.compile(r"prompts[/\\]([\w-]+)-phase\.md")
 RUN_RE = re.compile(r"wf[/\\]+runs[/\\]+([\w.-]+(?:[/\\]+subtasks[/\\]+\d+)?)")
 ATTEMPT_RE = re.compile(r"Attempt:\s*(\d+)")
+
+# A transcript gap longer than this is machine-off / session-suspend time, not
+# work: the longest legal single event is a foreground command at the maximum
+# Bash timeout (600s), so a longer gap cannot be work.
+# ponytail: fixed cap; make it a flag if a longer legitimate event appears
+IDLE_CAP_S = 600
+
+
+def _ts(row):
+    """The transcript row's timestamp as a datetime, or None."""
+    t = row.get("timestamp")
+    if not t:
+        return None
+    try:
+        return datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def first_text(content):
@@ -47,12 +65,21 @@ def scan_transcript(path):
                "phase": m_phase.group(1),
                "attempt": int(m.group(1)) if (m := ATTEMPT_RE.search(prompt)) else 1,
                "api_calls": 0, "output": 0, "cache_write": 0, "cache_read": 0,
-               "peak_ctx": 0}
+               "peak_ctx": 0, "active_s": 0}
+        prev = _ts(head)
         for line in f:
             try:
                 row = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue
+            # Active wall time: inter-event deltas with suspend gaps capped, so a
+            # phase spanning a powered-off night reports its worked minutes, not
+            # the manifest's started..ended span.
+            t = _ts(row)
+            if t is not None:
+                if prev is not None:
+                    rec["active_s"] += max(0, min((t - prev).total_seconds(), IDLE_CAP_S))
+                prev = t
             u = (row.get("message") or {}).get("usage") if row.get("type") == "assistant" else None
             if not u:
                 continue
@@ -63,6 +90,7 @@ def scan_transcript(path):
             rec["peak_ctx"] = max(rec["peak_ctx"], sum(
                 u.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens",
                                       "cache_read_input_tokens", "output_tokens")))
+    rec["active_s"] = round(rec["active_s"])
     meta = path[:-len(".jsonl")] + ".meta.json"
     if os.path.exists(meta):
         try:
@@ -117,11 +145,14 @@ def selftest():
         usage = {"input_tokens": 5, "cache_creation_input_tokens": 100,
                  "cache_read_input_tokens": 1000, "output_tokens": 20}
         lines = [
-            {"type": "user", "message": {"role": "user", "content":
-                "Read and follow `x/prompts/implement-phase.md`. Run dir: "
+            {"type": "user", "timestamp": "2026-08-07T10:00:00Z", "message": {"role": "user",
+                "content": "Read and follow `x/prompts/implement-phase.md`. Run dir: "
                 "`.claude/wf/runs/HER-1/subtasks/2`. Attempt: 3."}},
-            {"type": "assistant", "message": {"usage": usage}},
-            {"type": "assistant", "message": {"usage": usage}},
+            {"type": "assistant", "timestamp": "2026-08-07T10:00:30Z",
+             "message": {"usage": usage}},
+            # 20-min gap: machine-off/suspend time, capped at IDLE_CAP_S
+            {"type": "assistant", "timestamp": "2026-08-07T10:20:30Z",
+             "message": {"usage": usage}},
         ]
         with open(os.path.join(sub, "agent-a1.jsonl"), "w", encoding="utf-8") as f:
             f.writelines(json.dumps(l) + "\n" for l in lines)
@@ -147,6 +178,8 @@ def selftest():
         assert row["attempt"] == 3 and row["agent"] == "wf-phase", row
         assert row["api_calls"] == 2 and row["cache_read"] == 2000, row
         assert row["peak_ctx"] == 1125, row
+        assert row["active_s"] == 30 + IDLE_CAP_S, "suspend gap must be capped: %s" % row
+        assert rows_by_phase["on-end"]["active_s"] == 0, "no timestamps -> 0 active time"
         assert rows_by_phase["on-end"]["run"] == "HER-1", rows_by_phase
         assert r["total"]["output"] == 60, r
         assert report([os.path.join(td, "proj")], match=["HER-9"])["phase_dispatches"] == []

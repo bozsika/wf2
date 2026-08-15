@@ -76,6 +76,17 @@ snapshot/screenshot only when the criterion is itself visual. Every tool
 round-trip re-sends your whole context — a criterion driven in 3 calls costs a
 tenth of the same criterion driven in 30.
 
+**Tooling-fault two-strike rule (binding).** A criterion can fail two ways: the
+product misbehaves, or the verification tooling itself does (the harness can't
+resolve an element, a driver races, a verb is missing) with no evidence against
+the product. The artifact must say which. When a criterion fails on tooling
+mechanics and the prior attempt's artifact already attributed that same
+criterion's failure to tooling, do not return `FAIL` — return
+`BLOCKED: <criterion> — the tooling cannot answer it`. A re-loop re-runs the
+same tooling and spends a full implement-and-drive cycle to arrive back here;
+two independent tooling failures on one criterion is the proof that looping
+cannot conjure the fix.
+
 **Dataset precheck (binding).** Before driving the UI for any criterion, confirm
 the current dataset can actually produce the state the drive needs — usually one
 read-only query or count. When it cannot, do not attempt the drive: return the

@@ -22,6 +22,12 @@ project `plan_topics` (extra required sections).
      the interaction no lower tier can express; the verify phase executes
      these assignments instead of re-deriving strategy, so a criterion mapped
      to tier 1 is settled by the test suite and never re-driven by hand.
+     Weigh interaction depth before assigning tier 3: a criterion whose UI
+     path chains deeply nested containers (modal inside modal inside modal,
+     a grid inside the innermost one) with no proven harness precedent for
+     that depth is assigned tier 1 or 2 plus an explicitly named residual
+     hand check — a scripted drive is at its most fragile exactly there, and
+     a failed drive costs a full boot per attempt.
    - **Probes** — only when rule 5 applies: the same probe questions as your
      return's `PROBES:` lines, verbatim (the return is ephemeral; the plan
      file is what a resumed run still has).

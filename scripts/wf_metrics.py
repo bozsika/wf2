@@ -40,11 +40,18 @@ def apply_transcript_tokens(manifests, cost_rows):
     an advisor call is invisible to it, ~2x low on the deep tier — so the
     transcript is the trusted number and the manifest only a fallback. Keyed on
     the run dir (archive `-runN` suffix stripped), phase, attempt; a reworked slug
-    shares transcripts with its earlier run, so peaks may blend across reworks."""
-    peak = {}
+    shares transcripts with its earlier run, so peaks may blend across reworks.
+
+    Also stashes `_active_s` per phase: the transcript's suspend-capped active
+    wall time (summed over multiple dispatches of the same phase attempt, e.g.
+    verify plus its judge). The manifest's started..ended span silently absorbs
+    machine-off time — one overnight suspend inside a phase poisons every
+    per-phase average — so where a transcript exists its active time wins."""
+    peak, active = {}, {}
     for r in cost_rows:
         key = (r["run"], r["phase"], r.get("attempt", 1))
         peak[key] = max(peak.get(key, 0), r["peak_ctx"])
+        active[key] = active.get(key, 0) + (r.get("active_s") or 0)
     counts = {"transcript": 0, "manifest_fallback": 0}
     for m in manifests:
         run = wf_cost.norm_match(m.get("_rel") or m.get("id") or "")
@@ -52,6 +59,10 @@ def apply_transcript_tokens(manifests, cost_rows):
             key = (run, p["phase"], p.get("attempt", 1))
             if key in peak:
                 p["agent_tokens"] = peak[key]
+                # 0 means the transcript carried no timestamps — no signal, not
+                # "took no time"; stamping it would erase a real manifest span.
+                if active[key] > 0:
+                    p["_active_s"] = active[key]
                 counts["transcript"] += 1
             elif p.get("agent_tokens"):
                 counts["manifest_fallback"] += 1
@@ -95,7 +106,11 @@ def report(manifests, token_budget=100000):
             st = per_phase.setdefault(p["phase"], {"tokens": 0, "count": 0, "wall_s": 0.0})
             st["tokens"] += t
             st["count"] += 1
-            d = secs(p.get("started"), p.get("ended"))
+            # Transcript active time beats the manifest span: the span absorbs
+            # suspend/machine-off gaps the transcript's capped deltas exclude.
+            d = p.get("_active_s")
+            if d is None:
+                d = secs(p.get("started"), p.get("ended"))
             if d is not None:
                 st["wall_s"] += d
                 run_wall += d
@@ -371,15 +386,34 @@ def selftest():
                 {"phase": "implement", "attempt": 2, "agent_tokens": 10}]},
         ]
         rows = [
-            {"run": "HER-272", "phase": "review", "attempt": 1, "peak_ctx": 255489},
-            {"run": "HER-272", "phase": "review", "attempt": 1, "peak_ctx": 200000},
+            {"run": "HER-272", "phase": "review", "attempt": 1, "peak_ctx": 255489,
+             "active_s": 30},
+            {"run": "HER-272", "phase": "review", "attempt": 1, "peak_ctx": 200000,
+             "active_s": 20},
             {"run": "HER-900/subtasks/1", "phase": "implement", "attempt": 2, "peak_ctx": 77},
         ]
         counts = apply_transcript_tokens(ms, rows)
         assert counts == {"transcript": 2, "manifest_fallback": 1}, counts
         assert ms[0]["phases"][0]["agent_tokens"] == 255489, "max of duplicate rows wins"
+        assert ms[0]["phases"][0]["_active_s"] == 50, "duplicate dispatches sum active time"
         assert ms[0]["phases"][1]["agent_tokens"] == 50, "no transcript -> manifest kept"
+        assert "_active_s" not in ms[0]["phases"][1], "no transcript -> no active stamp"
         assert ms[1]["phases"][0]["agent_tokens"] == 77, "subtask joins on its dir"
+        assert "_active_s" not in ms[1]["phases"][0], \
+            "a timestamp-less transcript is no signal, not zero time"
+
+        # report() prefers transcript active time over the manifest span: a phase
+        # spanning a powered-off night (9h span) reports its worked minutes.
+        rp = report([{
+            "id": "rz", "workflow": "task", "status": "done",
+            "kb": {"docs": [], "coverage": "matched", "bytes": 0},
+            "phases": [{"phase": "verify", "attempt": 1, "status": "fail",
+                        "agent_tokens": 10, "_active_s": 600,
+                        "started": "2026-08-07T21:49:00+00:00",
+                        "ended": "2026-08-08T06:37:00+00:00"}],
+            "escalations": [], "verification_source": None}])
+        assert rp["wall_clock"]["per_phase_avg_s"]["verify"] == 600, rp["wall_clock"]
+        assert rp["wall_clock"]["avg_run_s"] == 600, rp["wall_clock"]
     print("wf_metrics selftest OK")
 
 
