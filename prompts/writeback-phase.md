@@ -3,18 +3,14 @@
 Distill what this run learned that the code cannot express. Most runs produce
 nothing — that is the correct default, not a failure.
 
-Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB dir
-(as passed by the caller), repo root, gate script path.
+Inputs: run dir (read its artifacts: spec, plan, review, verify log, research),
+KB dir (as passed by the caller), repo root, gate script path.
 
 1. Candidate knowledge only: why-decisions with rejected alternatives, domain
    terms the code encodes implicitly, conventions where no code exemplar exists,
-   failure modes discovered (review/verify failures that looked right are failure-mode
-   material). Never structure or current behaviour — that is read from code.
-   Also harness gaps: an interaction verify had to hand-script through
-   interactive tooling because the project's scripted harness lacks a verb for
-   it. The second run to hand-script the same interaction has paid for the verb
-   — name it in your return as a harness-extension candidate (it is report
-   material for the user, not a KB doc).
+   failure modes discovered (review or sweep failures that looked right are
+   failure-mode material). Never structure or current behaviour — that is read
+   from code.
 2. Draft each doc into `<run-dir>/writeback/<folder>/<name>.md`, mirroring the KB
    layout (decisions/ domain/ conventions/ failure-modes/), with frontmatter:
    ---
@@ -28,11 +24,9 @@ Inputs: run dir (read its artifacts: spec, plan, review, verify, research), KB d
    verified: <today, YYYY-MM-DD>
    ---
    Inline `[a, b]` lists only. Body ≤150 lines, dense, no filler.
-   `phases:` names the loop phases the doc serves (implement, review, verify) —
-   selected docs ride in context on every call of every dispatch of each listed
-   phase, and a doc without the key rides them all, so tag every doc that serves
-   specific phases only (a review check, a verify-harness note). Omit the key
-   only when the doc genuinely belongs everywhere.
+   `phases:` — see `commands/init.md`'s KB README template for what it does;
+   tag every doc that serves specific phases only, omit the key when the doc
+   genuinely belongs everywhere.
    Keywords route retrieval against *spec text*: write them in every language the
    project's specs arrive in (e.g. English + Hungarian stems when tickets are
    Hungarian) — match what sibling docs do. Keywords ≥5 chars match as word

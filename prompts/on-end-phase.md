@@ -5,8 +5,9 @@ These hooks run downstream of already-shipped code: your job is the run's outwar
 effects (ticket transitions, notifications, comments), nothing else.
 
 Inputs: run dir, spec, the numbered instructions, and the outcome artifacts — the ones your
-dispatch names, else these under the run dir, whichever exist: `deviations.md`, `verify.md`,
-`escalation-answer.md`, `review-<A>.md`. Read only the ones an instruction actually needs. Report facts as the artifacts state them; never
+dispatch names, else these under the run dir, whichever exist: `deviations.md`,
+`escalation-answer.md`, `review-<A>.md` (its `## Manual` heading carries the criteria left to
+the human testers). Read only the ones an instruction actually needs. Report facts as the artifacts state them; never
 re-derive an outcome from the code, and change no file in the repo.
 
 Rules, binding:

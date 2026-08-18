@@ -46,7 +46,12 @@ def sweep(run_dir, config_path, log_name="verify.log"):
     finally:
         for cmd in cfg.get("verify_teardown") or []:
             results.append(dict(run_cmd(cmd, log_path), teardown=True))
-    return {"pass": ok, "results": results, "log": log_path.replace("\\", "/")}
+    out = {"pass": ok, "results": results, "log": log_path.replace("\\", "/")}
+    # verify.json is the orchestrator's trust anchor: the sweep runs inside the
+    # implement subagent, whose stdout the orchestrator never sees.
+    with open(os.path.join(run_dir, "verify.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2)
+    return out
 
 
 def selftest():
@@ -63,6 +68,8 @@ def selftest():
         r = sweep(td, cfgp)
         assert r["pass"] is True and [x["exit"] for x in r["results"]] == [0, 0, 0], r
         assert r["results"][-1]["teardown"] is True
+        with open(os.path.join(td, "verify.json"), encoding="utf-8") as f:
+            assert json.load(f)["pass"] is True
         log = open(os.path.join(td, "verify.log"), encoding="utf-8").read()
         assert "=== echo one" in log and "one" in log and "bye" in log
 

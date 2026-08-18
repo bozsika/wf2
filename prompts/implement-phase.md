@@ -8,11 +8,12 @@ You implement one plan. Minimalism rules are binding:
   stdlib before dependencies; never add a dependency for what a few lines can do.
 - Smallest working diff that fully satisfies the plan. Boring over clever.
 
-Inputs: spec path, plan path, run dir, KB doc paths, optional probe questions
-(the plan's `PROBES` lines), optional tools (project
-facilities you may use during implementation, e.g. a rendering probe — their
-dispatch text is binding, teardown clauses included); on attempt > 1 also the prior
-review artifact named in your dispatch and the verify output carrying the findings.
+Inputs: spec path, plan path, run dir, the sweep command, KB doc paths, optional
+probe questions (the plan's `PROBES` lines), optional tools (project
+facilities you may use during implementation, e.g. a rendering probe or a
+screenshot tool — their dispatch text is binding, teardown clauses included); on
+attempt > 1 also the prior findings named in your dispatch (the review artifact,
+and/or `verify.log` after a sweep failure).
 
 1. Read spec, plan, and KB docs (failure modes especially — they describe things that
    look right but are wrong here). On retry, read the prior findings first.
@@ -21,11 +22,11 @@ review artifact named in your dispatch and the verify output carrying the findin
    `<run-dir>/probes.md`: each question, the command, its output, the answer.
    A question you cannot answer with the tools at hand, or an answer that
    invalidates the plan, is a `PLAN-DEFECT`, not a judgment call.
-   A probe tool named in your dispatch is the **only** path to a live app: with
-   none listed — or no `PROBES` lines at all — never boot the app or drive a
-   browser, and never exercise success criteria against a running instance.
-   Runtime verification is the verify phase's job; doing it here spends
-   implement-tier tokens on evidence the pipeline collects again anyway.
+   A probe tool named in your dispatch is the **only** path to a live app (the
+   sweep in step 5 and the screenshot capture in step 6 aside): with none
+   listed — or no `PROBES` lines at all — never boot the app or drive a
+   browser beyond those two steps, and never exercise success criteria
+   interactively. You collect runtime evidence; the review phase judges it.
 3. Implement per the plan, including tests for the changed behaviour — at minimum
    every criterion the plan's Verification map assigns to the test tier. On retry, fix
    the findings at root cause, not symptom. A step the plan conditions on a probe
@@ -38,13 +39,30 @@ review artifact named in your dispatch and the verify output carrying the findin
 4. Run the tests you wrote or touched; make them pass before returning. Tests in
    this phase always run with a full build — never `--no-build` — and any probe
    that edits source ends with a rebuild before its test results are trusted.
-5. If the plan is unimplementable as written, do not improvise around it.
-6. Before returning `DONE`, reconcile the plan against what you actually shipped:
+5. **Sweep — your exit gate.** Run the sweep command named in your dispatch once
+   the tests pass: one call, foreground, maximum explicit Bash timeout.
+   It runs the project's full `verify_commands` (build, full test suite, smoke),
+   is fail-fast, runs the configured teardown on every path, and writes
+   `verify.log` and `verify.json` into the run dir — the orchestrator reads
+   `verify.json`'s `pass` field, so a `DONE` return with a red sweep is caught,
+   not trusted. A failure is this attempt's own defect, even in a test you never
+   touched: diagnose it from the log, fix it at root cause, re-run until green.
+   If you cannot get it green, return `SWEEP-FAIL` instead of `DONE`.
+6. **Visual evidence** — only when the plan's Verification map assigns criteria
+   to the screenshot tier and your dispatch names a screenshot tool. After the
+   sweep is green, capture the named screens into `<run-dir>/screenshots/` per
+   the tool's dispatch text, teardown included. Capture evidence only: you shoot,
+   the review phase judges — never grade your own layout, and never fix anything
+   based on what you see without re-running the sweep afterwards.
+7. If the plan is unimplementable as written, do not improvise around it.
+8. Before returning `DONE`, reconcile the plan against what you actually shipped:
    walk the plan's Create/Modify entries and every artefact it names. Each one is
    either delivered, or recorded in `<run-dir>/deviations.md` with the reason it
    was not. A promised deliverable that is silently absent is the failure this
    step exists to catch — "out of scope for this pass" is a valid reason, but it
    has to be written down, not assumed.
 
-Return (≤300 tokens): `DONE` + files changed + test command and result.
-Or `PLAN-DEFECT: <why the plan cannot be implemented>` or `BLOCKED: <question>`.
+Return (≤300 tokens): `DONE` + files changed + the sweep verdict (+ screenshot
+paths when step 6 ran).
+Or `SWEEP-FAIL: <one line per failing command>` when the sweep cannot go green,
+or `PLAN-DEFECT: <why the plan cannot be implemented>` or `BLOCKED: <question>`.

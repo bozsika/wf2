@@ -17,14 +17,13 @@ overwrite.
         "on_end": [],
         "kb_dir": ".claude/kb",
         "plan_topics": [],
-        "phase_tools": { "research": [], "review": [], "verify": [] },
+        "phase_tools": { "research": [], "implement": [], "review": [], "verify": [] },
         "phase_agents": {
           "research": "wf-phase",
           "decompose": "wf-deep",
           "plan": "wf-deep",
           "implement": "wf-phase",
           "review": "wf-deep",
-          "verify": "wf-cheap",
           "integrate-verify": "wf-phase",
           "writeback": "wf-cheap"
         },
@@ -49,7 +48,10 @@ overwrite.
   the standing authorization to act on them unattended. Hooks report on the run;
   they never change the repo (that is what the phases before them are for), and
   a hook that fails is reported, not retried — its run has already shipped.
-  `verify_teardown` entries run after every verify sweep (`wf_verify.py`),
+  `verify_commands` is the sweep (`wf_verify.py`) the implement phase runs as
+  its exit gate and epic integrate-verify re-runs across subtasks;
+  `phase_tools.verify` names tools for integrate-verify only.
+  `verify_teardown` entries run after every sweep,
   pass or fail, exit codes ignored — put host/process cleanup here so teardown
   is a script guarantee rather than agent discipline.
   `auto_commit` true makes runs commit their own changes (per subtask on
@@ -115,7 +117,7 @@ overwrite.
       Dense technical body.
 
       phases: (optional) names the loop phases the doc serves — implement,
-      review, verify. Selected docs ride in context on every call of each
+      review. Selected docs ride in context on every call of each
       listed phase's dispatches; a doc without the key rides them all. Tag
       docs that serve specific phases only.
 
@@ -124,6 +126,7 @@ Then sanity-run:
 (expect coverage `none` on a fresh KB).
 
 Report what was created and suggest filling `verify_commands` first — that is
-what makes the verify phase real. Mention the phase→agent split (deep opus/high
-for decompose/plan/review, sonnet/high default, haiku/low for verify/writeback)
-and that per-phase model and effort live in the agent files, not in config.json.
+what makes the implement phase's exit sweep real. Mention the phase→agent split
+(deep opus/high for decompose/plan/review, sonnet/high default, haiku/low for
+writeback) and that per-phase model and effort live in the agent files, not in
+config.json.

@@ -16,18 +16,17 @@ project `plan_topics` (extra required sections).
    - One additional section per `plan_topics` entry (e.g. **Localization**).
    - **Verification map** — one line per success criterion: the cheapest tier
      that fully tests it. Tiers, in order: (1) an automated test implement
-     writes, (2) a headless read — model/config dump, contract check, query,
-     (3) the project's scripted harness, (4) interactive tooling (live
-     browser/app driving). Assign tier 4 only with a one-line reason naming
-     the interaction no lower tier can express; the verify phase executes
-     these assignments instead of re-deriving strategy, so a criterion mapped
-     to tier 1 is settled by the test suite and never re-driven by hand.
-     Weigh interaction depth before assigning tier 3: a criterion whose UI
-     path chains deeply nested containers (modal inside modal inside modal,
-     a grid inside the innermost one) with no proven harness precedent for
-     that depth is assigned tier 1 or 2 plus an explicitly named residual
-     hand check — a scripted drive is at its most fragile exactly there, and
-     a failed drive costs a full boot per attempt.
+     writes — settled by the sweep; (2) a headless read — model/config dump,
+     contract check, read-only query — implement runs it and records the
+     evidence in the run dir; (3) a screenshot — only for criteria about what
+     the screen looks like (layout, visibility, rendering): implement captures
+     the named screen, review judges it; (4) manual — interaction flows,
+     save/refuse behaviour, anything only a human driving the app can confirm.
+     Tier 4 is not a failure to plan: nothing in the pipeline drives the UI,
+     so a criterion that needs interaction is manual by design — name it
+     plainly so the report hands it to the human testers instead of any phase
+     claiming or failing it. Later phases execute these assignments instead of
+     re-deriving strategy.
    - **Probes** — only when rule 5 applies: the same probe questions as your
      return's `PROBES:` lines, verbatim (the return is ephemeral; the plan
      file is what a resumed run still has).
@@ -39,15 +38,15 @@ project `plan_topics` (extra required sections).
    - one that gates a destructive step (deletion, rewrite, data migration);
      the plan may still contain the step, written as conditional on the
      probe's outcome.
-   - one about the runtime dataset that a live verify drive depends on: when
-     a success criterion can only be verified by driving the UI, name the data
-     state the drive needs (rows that make the action reachable, a fixture the
-     scenario consumes) so it is checked cheaply before anyone drives.
+   - one about the runtime dataset a screenshot-tier criterion depends on:
+     when the screen only shows the thing given certain rows, name that data
+     state (seeded fixture, existing rows) so implement checks it cheaply
+     before booting anything.
 
    A probe is answerable by a command that reads state — a grep, a query, a
    log scan. If answering it would require booting the app or driving a
-   browser, it is not a probe: it is a verify criterion. Record it in
-   **Edge cases** and leave it to the verify phase.
+   browser, it is not a probe: it is a success criterion. Record it in
+   **Edge cases** and assign it a tier in the Verification map.
 6. A success criterion quantified over surfaces ("every X", "minden ilyen…",
    "all places that…") is scoped by a code sweep, never by the spec's own list:
    enumerate the candidates from the repo (grep the member type, the interface,
@@ -73,8 +72,4 @@ Return (≤300 tokens): `PLANNED`, the plan path, and the complete list of files
 be created or modified (this list drives a KB retrieval rerun — omit nothing);
 plus, when rule 5 applies, `PROBES:` with one line per assumption —
 the question and how to answer it empirically.
-When the Verification map assigns **every** criterion to tier 1 (settled by the
-test suite inside `verify_commands`), add the line `VERIFY: commands-only` — the
-orchestrator then runs the command sweep itself instead of dispatching a verify
-subagent. Any criterion at tier 2 or above means omit the line entirely.
 Or `BLOCKED: <question>`.

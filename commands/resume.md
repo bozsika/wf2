@@ -15,7 +15,7 @@ pipeline you are resuming, the `SCRIPTS`/`PROMPTS`/`MF` shorthand, and the
 
 Pipeline order (workflow `task`, and each epic subtask):
 retrieve → research (conditional) → plan (+ retrieval rerun) →
-[implement → review → verify → loop gate] × loop_limit → writeback →
+[implement (sweep is its exit gate) → review → loop gate] × loop_limit → writeback →
 on-end hooks (config `on_end`; nothing to resume when empty). An epic's hooks run
 once at epic level, never inside a resumed subtask.
 Phase prompts are in `$PROMPTS/*.md`, dispatched exactly as `/wf:task` describes;
@@ -29,7 +29,11 @@ Branch on `status`:
 
 - **running** (crash): find the last phase record. If its `status` is `"running"`,
   re-run that phase with the same attempt number; otherwise continue with the next
-  phase in pipeline order. Epic: also read `subtasks`; resume the in-flight subtask
+  phase in pipeline order. A crash between a passing review and writeback resumes
+  at the **loop gate**, not at writeback — the gate's residue is what a crash there
+  loses: the `--user-verify` stop (a run must not ship without the user's verdict)
+  and the `set-verification` tree-hash stamp when `verification` is still unset.
+  Epic: also read `subtasks`; resume the in-flight subtask
   the same way, then continue dispatching via `MF next-ready` exactly as `/wf:epic`
   §2 describes — never hand-pick a pending subtask; readiness is the script's call.
 - **waiting_user**: show `waiting.question` and ask the user now. Branch on
@@ -37,8 +41,8 @@ Branch on `status`:
   - `waiting.kind` = **escalation**: save the answer to `$RUN/escalation-answer.md`,
     `MF set-status --status running`, and re-run the phase that escalated (the
     last `escalations` entry) with that file as an extra input.
-  - `waiting.kind` = **verification**, answer = pass: record verify if absent (`MF phase-start
-    --phase verify --attempt <A>` then `MF phase-end --phase verify --attempt <A>
+  - `waiting.kind` = **verification**, answer = pass: record it (`MF phase-start
+    --phase user-verify --attempt <A>` then `MF phase-end --phase user-verify --attempt <A>
     --status pass`), `MF set-verification --source user`, `MF set-status --status
     running`, continue with writeback. Epic: this is the epic verdict — continue
     at epic writeback.
