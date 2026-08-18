@@ -66,7 +66,7 @@ The sweep is implement's exit gate: it runs every `verify_commands` entry, write
 `MF phase-end` accordingly: `DONE` (with `verify.json` green) → `--status pass`; `SWEEP-FAIL` → `--status fail`, then the loop gate; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
-> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <review-phase paths; on A > 1 after a review `FAIL`, the narrowed list from the loop gate>. Review tools: <config `phase_tools.review`>. Attempt: A. Write `$RUN/review-<A>.md`; on A > 1 the prior findings are `$RUN/review-<A-1>.md`.
+> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <review-phase paths; on A > 1 after a review `FAIL`, the narrowed list from the loop gate>. Review tools: <config `phase_tools.review`>. Sweep (after inline fixes only): `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` — foreground, maximum explicit Bash timeout. Attempt: A. Write `$RUN/review-<A>.md`; on A > 1 the prior findings are `$RUN/review-<A-1>.md`.
 `MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review-<A>.md` — `PLAN-DEFECT` also maps to `--status fail`, then escalate per the loop gate.
 
 Each attempt writes its own file — attempt 1's findings are usually the run's most valuable output and must not be overwritten by a later pass that had less to say.
@@ -80,14 +80,19 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   --kind verification --question "<what the user should check>" --context "<run-id>"`, tell the
   user what to test and to answer via `/wf:resume <run-id>`, **stop** — the user's answer is the
   verdict. Otherwise: `MF set-verification --run-dir "$RUN" --source auto --tree-hash <the output
-  of `python "$SCRIPTS/wf_tree.py" tree-hash`>` (review changes no files, so the hash still names
-  implement's swept tree; it lets an epic's integrate-verify skip a provably redundant re-sweep)
-  → Phase 6. A `PASS` with warnings is a pass: warnings
+  of `python "$SCRIPTS/wf_tree.py" tree-hash`>` — with no `Fixed inline` in the return, review
+  changed no files and the hash names implement's swept tree; a `PASS` carrying
+  `Fixed inline: <n>` means the reviewer edited and re-swept, so first read `$RUN/verify.json`
+  and downgrade a missing or red file to `SWEEP-FAIL` exactly as in phase 3 — the reviewer's
+  edits are code changes and its sweep is what vouches for them. Either way the hash computed
+  now names a swept tree and lets an epic's integrate-verify skip a provably redundant
+  re-sweep. → Phase 6. A `PASS` with warnings is a pass: warnings
   ride the writeback (pass them as `Lessons:`) or the next task — never spend an implement
   attempt on them. Any code-touching dispatch costs its full cold-start (context floor plus a
   mandatory build-and-test cycle) no matter how small the diff, so "it's only a one-line
   cleanup" never makes the pass cheap. A finding that genuinely must land this run is the
-  reviewer's call to make via `FAIL`, not yours to re-add after a `PASS`.
+  reviewer's call to make via `FAIL` or its inline-fix lane, not yours to re-add after a
+  `PASS`.
 - Any phase returned `PLAN-DEFECT` or `BLOCKED` → **escalate**: `MF add-escalation --run-dir "$RUN" --phase <p> --reason "<…>"`. Then:
   - Default (`no_stops` false), or the blocker names a **security** exposure (always, `no_stops` notwithstanding): `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
   - `no_stops` true (non-security): decide it yourself — the most defensible, most *reversible* answer. Write decision + reasoning + what would reverse it to `$RUN/escalation-answer.md`, then continue exactly as `/wf:resume` would with that answer: re-run the escalating phase with the file as extra input. Every auto-decided escalation is surfaced prominently in the report — decide-and-log, never decide-and-bury.

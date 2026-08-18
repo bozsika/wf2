@@ -13,7 +13,8 @@ docs, the tests as code, and the run dir's artifacts — the implement phase's
 sweep already ran the build, the full test suite and the smoke, and left
 `verify.log`, `verify.json`, any dumps, and `screenshots/` behind. Read those;
 never boot the app, re-run the test suite, or drive a browser — having Bash is
-not having those tools.
+not having those tools. The one exception is the post-inline-fix sweep below:
+that verifies *your* edits, never re-collects implement's evidence.
 
 Checklist — every dimension, findings with file:line:
 
@@ -48,11 +49,28 @@ finding: it belongs to the spec's manual tier. List it under `## Manual` in the
 artifact — the report carries that list to the human testers. An unlisted one
 is a silently dropped criterion.
 
+**Inline fixes.** A finding whose entire fix is text with no behavioural surface —
+comment/doc-comment wording, dead-code deletion, a string or caption, a rename
+local to the diff — never justifies an implement attempt: apply it yourself,
+before writing the artifact. The boundary is behavioural surface, not size:
+anything that changes what executes (a guard, an attribute, an operator, an
+initialisation order) is not inline-fixable no matter how small. After your
+edits — only when your verdict is `PASS`: a `FAIL`'s implement retry re-sweeps
+the tree anyway, your edits included — re-run the sweep command named in your
+dispatch; even a comment-only edit can go red (encoding, captions). If the
+sweep fails on your edit, revert
+the edit, re-run the sweep to restore a green `verify.json`, and record the
+finding as a warning instead — never loop on your own fix. List every applied
+edit under a `## Fixed inline` heading in the artifact, file:line plus one line
+each; an unlisted edit is an unreviewable change.
+
 A warning is, by definition, something no further attempt should be spent on this
 run — deferrable to the project's knowledge writeback or a later task. If a finding
-must be fixed before this run ships, it belongs in a `FAIL` verdict; a `PASS` whose
-warnings secretly need fixing is a mis-verdict, because the orchestrator never
-dispatches cleanup after a `PASS`.
+must be fixed before this run ships and is not inline-fixable, it belongs in a
+`FAIL` verdict; a `PASS` whose warnings secretly need fixing is a mis-verdict,
+because the orchestrator never dispatches cleanup after a `PASS`. The inline lane
+removes the excuse for the opposite mis-verdict too: a `FAIL` whose every driver
+you could have fixed inline is an implement attempt spent on wording.
 
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
 findings. Tag each finding with the KB doc path(s) it rests on — from the docs
@@ -60,7 +78,9 @@ you were given only — or `none`; the retrying implementer reads these to know
 which docs matter to the fix.
 
 Return (≤300 tokens): `PASS` (+ `Manual: <n>` when the artifact carries a
-`## Manual` heading), or `FAIL: <top findings, one line each>`, or
+`## Manual` heading, + `Fixed inline: <n>` when it carries a `## Fixed inline`
+section — the orchestrator must know your edits re-swept the tree), or
+`FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,
 not the implementation — that escalates instead of looping. Or
 `BLOCKED: <question>` when a finding needs the user's decision rather than
