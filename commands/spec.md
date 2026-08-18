@@ -35,7 +35,7 @@ in the pipeline drives the UI, so an unmarked one just becomes noise a later
 phase has to hand back anyway. Marking it at spec time is what keeps it out of
 every machine phase and in the human testers' hands.
 
-Show the saved spec, then recommend one workflow — the first that fits, in order:
+Do not print the spec — output only its path, then recommend one workflow — the first that fits, in order:
 
 - `/wf:simple <path>` — one concern, obvious approach, a handful of files, nothing
   to design. No plan phase, runs inline.
