@@ -149,4 +149,25 @@ where `/wf:resume <run-id>` can still find them.
 
 ## Report
 
-Outcome, run dir, attempts used, the `## Manual` items from the final review artifact (the criteria handed to the human testers — omit when there are none), KB docs written/rejected, the plugin version from `manifest.json`'s `wf` field when it ends `-dirty` or when any phase record carries its own `wf` (the plugin was edited mid-run, and the phases either side of it did not run the same system), and — unless auto-committed — a reminder: the run dir and KB writeback land as uncommitted files — review with `git diff` and commit them (run history is version-controlled, spec §3). What the on-end hooks did, one line each — or, when `on_end` is empty and `spec_source` names an issue tracker, a reminder to transition the source ticket by hand.
+For a run that reached phase 6, a fixed template — these lines, in this order, and nothing else
+(a run that stopped early reports per the rule that stopped it). The run's value is already in
+the commit, the diff and the ticket; the report answers only *did it land, what did not, and was
+the tracker told*. Never print the commit hash, a changed-file tour, or the review artifact's
+`## Manual` items (those criteria came from the ticket — the testers already have them).
+
+1. **Outcome** — done / not done, attempts used, run dir.
+2. **Not delivered** — one line per thing the spec or ticket asked for that the shipped code does
+   not do: a deviation that changes what the ticket gets, a descoped or deferred item, an accepted
+   limitation, a blocker surfaced instead of implemented, an auto-decided escalation (surfaced
+   here in full), a skipped subtask. Something the run merely could not *verify* — a skipped
+   screenshot, a criterion moved to the manual tier, evidence a headless phase cannot produce —
+   is **not** an undelivered item: the code does it, the human testers confirm it. Nothing
+   undelivered → say so in those words.
+3. **Tracker** — the on-end hook return lines as they came back, one each (state transition with
+   its read-back value; comment posted or correctly not posted; any `FAILED:` line). When `on_end`
+   is empty and `spec_source` names an issue tracker: a reminder to transition the ticket by hand.
+4. **Housekeeping**, only when there is something to say: KB docs written/rejected (one line); the
+   plugin version from `manifest.json`'s `wf` field when it ends `-dirty` or any phase record
+   carries its own `wf` (the plugin was edited mid-run); `pre_dirty_skipped` paths from the stage
+   step; and — unless auto-committed — the run dir and KB writeback land as uncommitted files,
+   review with `git diff` and commit them.

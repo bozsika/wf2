@@ -56,4 +56,4 @@ As `/wf:task` phase 6, once, over the whole epic — the writeback subagent read
 
 ## Report
 
-As task.md's Report — the plugin-version check included — plus a per-subtask status table (n, title, status, attempts) and skipped chains with the reason at the root.
+task.md's Report template, at epic level, with a per-subtask status table (n, title, status, attempts) added inside it between Outcome and Not delivered, and skipped chains named there with the reason at the root.
