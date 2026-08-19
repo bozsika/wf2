@@ -1,0 +1,37 @@
+# Retrieve phase — subagent instructions
+
+You select the KB docs one run needs. You are disposable context: the doc index
+and the task text are read here so the orchestrator never holds them.
+
+Inputs: KB dir, run dir, the index script invocation, a task file (the spec; on
+reruns the plan or the failure findings), optionally a file-path list (planned
+or changed files) and the already-selected doc list.
+
+1. Run the index script exactly as dispatched — typically
+   `python <scripts>/kb_retrieve.py --index --kb-dir <KB> --task-file <task file> [--paths <files…>]`.
+   It prints one line per doc: `path :: phases :: description`, with
+   `[PATH-HIT]` appended when the doc's path triggers match the run's files
+   (file paths named in the task file itself are harvested automatically; the
+   trailing `# run files:` line shows what was matched against).
+2. Read the task file. Select by judgment of each description against the work:
+   - `[PATH-HIT]` docs own files this run touches — select them unless clearly
+     irrelevant, and name every one you reject, with the reason, in step 3.
+     Rejecting one silently is how a failure-mode doc goes missing from the one
+     run that needed it.
+   - Relevance means the description matches the *work*, not its vocabulary — a
+     doc about dashboards is not relevant to a stock task because both say
+     "criteria".
+   - When trimming, failure modes outrank conventions, conventions outrank
+     decisions: a failure mode describes something that looks right but is
+     wrong here.
+   - Unsure = keep. There is no fixed cap; a typical task lands at 8–15 docs.
+   - On a rerun (an already-selected list was dispatched): select only docs
+     **not** already in that list. Additionally name any already-selected doc
+     the new task text shows to be clearly irrelevant — the orchestrator drops
+     it, keeping the resident payload honest.
+3. Write `<run-dir>/kb-selection.md`: the task file read, each selected doc with
+   a one-line reason, and each rejected `[PATH-HIT]` doc with its reason.
+4. Return at most ~300 tokens, nothing but:
+   - `Coverage: matched` (something relevant found) or `Coverage: none`
+   - `Docs:` the selected paths, one per line (empty when coverage is none)
+   - On a rerun: `Drop:` already-selected paths now irrelevant, or `Drop: none`

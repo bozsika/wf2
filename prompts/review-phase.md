@@ -25,7 +25,11 @@ Checklist — every dimension, findings with file:line:
    manual-tier criteria by the human testers — name those under `## Manual`
    in the artifact, never as findings.
 2. **Conformance vs plan** — structure, contracts, responsibilities as planned?
-3. **KB failure modes** — does the change step on any retrieved failure-mode or convention doc?
+3. **KB failure modes** — does the change step on any retrieved failure-mode or
+   convention doc? For a defect with a distinctive symptom (an error code, an
+   exception, a failure phrasing), also grep the KB dir named in your dispatch
+   for that string — symptom-keyed docs are never in the dispatched list,
+   because no spec contains an error message.
 4. **Over-engineering** — unneeded abstractions, speculative flexibility,
    reinvented stdlib or existing helpers, dead code. Flag for deletion.
 5. **Tests** — do they exercise the changed behaviour? Would they fail if it broke?

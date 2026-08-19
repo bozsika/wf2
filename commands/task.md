@@ -13,7 +13,7 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 ## Orchestrator discipline (binding)
 
 - Never read code, KB doc bodies, or diffs in this session. Pass file *paths* to subagents, never content.
-- Every heavy phase (research, plan, implement, review, writeback) runs in a **fresh subagent** (Task tool).
+- Every heavy phase (retrieve, research, plan, implement, review, writeback) runs in a **fresh subagent** (Task tool).
 - Accept at most ~300 tokens back from any subagent; the artifact files carry the detail.
 - If `phase_agents.<phase>` names an agent, dispatch that phase with it as the Task tool's `subagent_type` — the agent definition carries the model and effort. Phases with no entry use the default subagent. Applies to every dispatch below, including loop reattempts. Pass the agent name to `phase-start` as `--agent` — that stamp is what lets metrics segment cost and pass rates by model.
 - Update the manifest via `MF` at **every** phase transition, and record each subagent's token usage from the Task tool result with `phase-end --agent-tokens`. When the tool result carries no usage figure, omit `--agent-tokens` entirely — metrics must never contain estimated numbers. (The figure is the subagent's peak context, not its traffic; `scripts/wf_cost.py` reads real traffic from transcripts.)
@@ -23,16 +23,19 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
 2. `MF setup --workflow task --spec <spec file> --loop-limit <loop_limit>` — add `--user-verify` if flagged. One call: derives the slug from the spec's `**Ticket:**` line (ids joined, e.g. `HER-262-263-265-266`; else `<YYYY-MM-DD>-<short-slug>` from the subject), creates the run dir under `.claude/wf/runs/`, copies the spec to `spec.md`, snapshots the tree baseline (`pre-run-tree.txt`), writes the manifest. `RUN` = the printed `run_dir`. Then the **dirty-tree preflight**: run `git status --porcelain`. Pre-dirty *non-source* paths (docs, run bookkeeping, unrelated config) are not a blocker — the stage step excludes them and the report names them. Pre-dirty **source paths that plausibly belong to this spec's area** are a blocker: they are an earlier, abandoned attempt at the same work, and every downstream phase that reads the tree (decompose, plan, implement, review) will treat that discarded design as the product's current state and defend it as a requirement. Escalate before phase 0: default (`no_stops` false) → `set-status waiting_user --kind escalation`, ask the user to commit, stash, or discard those paths, stop; `no_stops` true → decide-and-log per the loop-gate rule (`git stash push -- <those paths>` is the reversible default), record it in `escalation-answer.md`. Either way, once the paths are cleaned, re-snapshot the baseline (`python "$SCRIPTS/wf_tree.py" baseline --run-dir "$RUN"`) before phase 0 — the setup-time baseline still lists them as pre-dirty, and a stale baseline makes the stage step silently drop this run's later changes to those same files.
 
-## Phase 0 — Retrieve (script + your selection, no subagent)
+## Phase 0 — Retrieve (subagent)
 
-`python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --top-n 20 --select`
-The script prints `default_selection` (path_hits protected, capped at 8) and
-`dropped_path_hits`. Your part is judgment only, by each doc's `description` against the
-spec (descriptions are routing metadata — reading them is not reading KB bodies): veto a
-default doc clearly irrelevant to this spec, add a candidate the default missed; when
-unsure, keep the default. Name every `dropped_path_hits` entry in the report — a silent
-drop is how a failure-mode doc goes missing from the one run that needed it.
-Then `MF set-kb --run-dir "$RUN" --docs <selected paths…> --coverage <coverage>` (bytes are summed from disk by the script).
+Selection is judgment over the full doc index, done in a disposable subagent — the
+index and the task text never enter this session. `MF phase-start --phase retrieve`;
+dispatch (`phase_agents.retrieve`):
+
+> Read and follow `$PROMPTS/retrieve-phase.md`. KB dir: `$KB`. Run dir: `$RUN`. Task file: `$RUN/spec.md`. Index script: `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB" --task-file "$RUN/spec.md"`.
+
+The return is `Coverage:` plus the selected doc paths (its reasons live in
+`$RUN/kb-selection.md` — never read that here). Then
+`MF set-kb --run-dir "$RUN" --docs <returned paths…> --coverage <coverage>` (bytes are
+summed from disk by the script) and
+`MF phase-end --phase retrieve --status pass --agent-tokens <n>`.
 
 ## Phase 1 — Research (conditional)
 
@@ -51,7 +54,13 @@ Run only when coverage is `none` and the task is non-trivial, or the spec flags 
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
-**Retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/plan.md" --paths <plan file list> --top-n 20 --select` — this is what fires path-keyed triggers (failure modes etc.); phase 0 had no paths, and the plan is the richer trigger text (the spec already fired its keywords in phase 0, and those selections persist). Veto/add from the default as in phase 0 (dropped path_hits named in the report); keep the whole selected set near ≤8 by vetoing the weakest non-path_hit docs. Append the newly selected: `MF set-kb --run-dir "$RUN" --append --docs <new paths>`. The manifest records the **full selected** list.
+**Retrieval rerun** (subagent, as phase 0 with `--attempt 2`): the plan is the richer
+task text, and its file list fires path triggers the spec's own named files may have
+missed. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/plan.md`, the index
+script invocation carrying `--paths <plan file list>`, and Already selected: <the current
+selected list>. Append the returned docs (`MF set-kb --append --docs <new paths>`) and
+drop any `Drop:` paths (`MF set-kb --remove --docs <paths>`). The manifest records the
+**full selected** list.
 
 **Per-phase doc lists.** The loop phases get a filtered slice of the *selected* set, not the full list: `python "$SCRIPTS/kb_retrieve.py" --restrict-to <selected paths…> --phase implement`, and again with `--phase review` — a pure frontmatter filter on each doc's `phases:` key (`commands/init.md`'s KB README template defines it), no re-scoring and no intersection on your side. Docs reported `missing` were deleted since selection — drop them and say so in the report.
 
@@ -60,13 +69,13 @@ The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end -
 The loop is 3→4→5 only. Research and planning never rerun inside it; retrieval reruns only as the loop gate's failure rerun below.
 
 **3 Implement** — `MF phase-start --phase implement --attempt A`. On A > 1, delete `$RUN/verify.json` first (never `verify.log` — that is the retry's findings input): the downgrade rule below reads that file, and a green verdict left by a prior attempt must not vouch for a tree the retry is about to change. Dispatch:
-> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths; on A > 1 after a review `FAIL`, the narrowed list from the loop gate>. Sweep: `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"`. Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Prior findings (A > 1): whichever exist of `$RUN/review-<A-1>.md` and `$RUN/verify.log`.
+> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <implement-phase paths; on A > 1 after a review `FAIL`, the narrowed list from the loop gate>. KB dir: `$KB` (index: `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB"`). Sweep: `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"`. Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Prior findings (A > 1): whichever exist of `$RUN/review-<A-1>.md` and `$RUN/verify.log`.
 
 The sweep is implement's exit gate: it runs every `verify_commands` entry, writes `$RUN/verify.log` and `$RUN/verify.json`, and guarantees `verify_teardown` on every path. After the return, read `$RUN/verify.json` (run bookkeeping, not code): a `DONE` whose `verify.json` is missing or carries `pass: false` is downgraded to `SWEEP-FAIL` — the file is the verdict, the return is only the claim. A dispatch that ends with no usable return at all → run config `verify_teardown` yourself before anything else (a dying sweep can orphan a host that locks the binaries every later build needs).
 `MF phase-end` accordingly: `DONE` (with `verify.json` green) → `--status pass`; `SWEEP-FAIL` → `--status fail`, then the loop gate; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
-> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <review-phase paths; on A > 1 after a review `FAIL`, the narrowed list from the loop gate>. Review tools: <config `phase_tools.review`>. Sweep (after inline fixes only): `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` — foreground, maximum explicit Bash timeout. Attempt: A. Write `$RUN/review-<A>.md`; on A > 1 the prior findings are `$RUN/review-<A-1>.md`.
+> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB docs: <review-phase paths; on A > 1 after a review `FAIL`, the narrowed list from the loop gate>. KB dir: `$KB`. Review tools: <config `phase_tools.review`>. Sweep (after inline fixes only): `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` — foreground, maximum explicit Bash timeout. Attempt: A. Write `$RUN/review-<A>.md`; on A > 1 the prior findings are `$RUN/review-<A-1>.md`.
 `MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review-<A>.md` — `PLAN-DEFECT` also maps to `--status fail`, then escalate per the loop gate.
 
 Each attempt writes its own file — attempt 1's findings are usually the run's most valuable output and must not be overwritten by a later pass that had less to say.
@@ -97,7 +106,13 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   - Default (`no_stops` false), or the blocker names a **security** exposure (always, `no_stops` notwithstanding): `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
   - `no_stops` true (non-security): decide it yourself — the most defensible, most *reversible* answer. Write decision + reasoning + what would reverse it to `$RUN/escalation-answer.md`, then continue exactly as `/wf:resume` would with that answer: re-run the escalating phase with the file as extra input. Every auto-decided escalation is surfaced prominently in the report — decide-and-log, never decide-and-bury.
 - Otherwise (review `FAIL`) and A < loop_limit → back to 3 with A+1; findings travel only as file paths. A review `FAIL` additionally triggers, before the re-dispatch:
-  - **Failure retrieval rerun** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/review-<A>.md" --paths <the `changed` list from `python "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`> --top-n 20 --select` — actual changed files beat the plan's forecast, and findings text fires triggers the spec never did. Veto/add from the default as in phase 0; append only docs not already selected (`MF set-kb --append`).
+  - **Failure retrieval rerun** (subagent, as phase 0 with the next `--attempt`): actual
+    changed files beat the plan's forecast, and findings text matches docs the spec never
+    did. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/review-<A>.md`, the
+    index script invocation carrying `--paths <the `changed` list from `python
+    "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>`, and Already selected: <the current
+    selected list>. Append the returned docs (`MF set-kb --append`); drop any `Drop:`
+    paths (`MF set-kb --remove`).
   - **Narrowed doc lists** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-line "<the review return's `KB:` line content>" --appended <newly appended paths…>` — prints the implement and review retry lists (the reviewer's explicit call rides as-is into both; appended docs filter per phase; missing files are dropped and reported). `KB: none` with nothing appended → the retry runs on the findings file alone. A `FAIL` return **missing** the `KB:` line is a reviewer slip — fall back to the full per-phase slices rather than silently stripping all KB context. A `SWEEP-FAIL` re-dispatch changes nothing here: full slices as before.
 - A == loop_limit → `MF set-status --run-dir "$RUN" --status skipped`; report what kept failing and that state is saved for `/wf:resume <run-id>`; **stop**.
 

@@ -199,7 +199,11 @@ def _disk_bytes(docs):
 def cmd_set_kb(a):
     m = load(a.run_dir)
     normalized_docs = [norm(d) for d in a.docs]
-    if a.append:
+    if a.remove:
+        gone = [d for d in m["kb"]["docs"] if d in normalized_docs]
+        m["kb"]["docs"] = [d for d in m["kb"]["docs"] if d not in normalized_docs]
+        m["kb"]["bytes"] = max(0, m["kb"]["bytes"] - _disk_bytes(gone))
+    elif a.append:
         new = [d for d in normalized_docs if d not in m["kb"]["docs"]]
         m["kb"]["docs"] += new
         # Bytes from disk count only the actually-added docs; a caller-supplied
@@ -340,6 +344,12 @@ def selftest():
         m = load(run)
         assert m["kb"]["docs"] == ["kb/failure-modes/a.md", "kb/conventions/b.md"]
         assert m["kb"]["bytes"] == 1400 and m["kb"]["coverage"] == "matched"
+        # remove drops from the set; a doc not in the set is a no-op; bytes floor at 0
+        main(["set-kb", "--run-dir", run, "--docs", "kb/conventions/b.md",
+              "kb/never/was.md", "--remove"])
+        m = load(run)
+        assert m["kb"]["docs"] == ["kb/failure-modes/a.md"], m["kb"]["docs"]
+        assert m["kb"]["coverage"] == "matched", "remove must not reset coverage"
         try:
             main(["set-status", "--run-dir", run, "--status", "waiting_user", "--question", "ok?"])
             assert False, "waiting_user without --kind must fail loud"
@@ -626,7 +636,9 @@ def main(argv=None):
         ("--docs", {"nargs": "*", "default": []}),
         ("--coverage", {"choices": ["none", "matched"]}),
         ("--bytes", {"type": int, "help": "omit to sum the docs' on-disk sizes"}),
-        ("--append", {"action": "store_true"}))
+        ("--append", {"action": "store_true"}),
+        ("--remove", {"action": "store_true",
+                      "help": "drop the named docs from the selected set"}))
     p = sub.add_parser("setup")
     p.add_argument("--run-dir", help="override the derived .claude/wf/runs/<slug> (epic subtasks)")
     p.add_argument("--runs-dir", default=".claude/wf/runs")

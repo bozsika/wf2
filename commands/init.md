@@ -121,6 +121,14 @@ overwrite.
       listed phase's dispatches; a doc without the key rides them all. Tag
       docs that serve specific phases only.
 
+      Selection is by description: a selection agent reads the full doc index
+      (path :: phases :: description) and picks by relevance, so the
+      description line carries the doc's fate. paths: globs mark the files
+      the doc owns (always dir/** — a bare directory matches nothing) and
+      flag it whenever a run touches them. keywords: serve failure-time
+      grep — put the distinctive symptoms (error codes, exception phrasings,
+      identifiers) there.
+
 Then sanity-run:
 `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_retrieve.py" --kb-dir .claude/kb --task-text smoke`
 (expect coverage `none` on a fresh KB).

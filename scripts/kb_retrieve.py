@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""KB retrieval: match task text + file paths against KB doc triggers.
+"""KB retrieval: the full-index listing a selection agent picks docs from,
+plus the mechanical helpers (path-glob matching, per-phase filtering, retry
+doc lists). The old keyword scorer remains for --top-n callers.
 
 Home of the shared frontmatter parser (imported by kb_check.py and wf_gate.py).
-Python 3 stdlib only. Output: JSON on stdout."""
+Python 3 stdlib only. Output: JSON on stdout, except --index (plain text)."""
 import argparse
 import json
 import os
 import re
+import sys
 
 FRONT_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*\n?", re.DOTALL)
 
@@ -158,6 +161,51 @@ def narrow(kb_line, appended):
         out["appended_missing"] = r["missing"]
         out[ph] = explicit + [p for p in r["docs"] if p not in explicit]
     return out
+
+
+HARVEST_RE = re.compile(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+\.[A-Za-z0-9]{1,7}")
+
+
+def harvest_paths(text):
+    """Repo-relative file paths named in task text, kept only when they exist on
+    disk -- a spec's prose names real seams, and a stale or invented path must
+    not fire path triggers."""
+    return sorted({norm(p) for p in HARVEST_RE.findall(text) if os.path.isfile(norm(p))})
+
+
+def index(kb_dir, paths):
+    """The selection agent's input: one line per doc -- `path :: phases ::
+    description`, with `[PATH-HIT]` appended when a path trigger matches one of
+    the run's files. No scoring, no cap: the KB is small enough to read whole,
+    and every mechanical cut this replaces has silently dropped a doc a run
+    needed."""
+    lines = []
+    for root, _dirs, files in os.walk(kb_dir):
+        for name in sorted(files):
+            if not name.endswith(".md"):
+                continue
+            fp = os.path.join(root, name)
+            with open(fp, encoding="utf-8", errors="replace") as f:
+                meta, _ = parse_frontmatter(f.read())
+            if not meta:
+                continue  # README etc. -- not a doc
+            trig = meta.get("triggers") or {}
+            hit = False
+            if isinstance(trig, dict) and paths:
+                for pat in trig.get("paths") or []:
+                    rx = glob_to_re(pat)
+                    if any(rx.match(norm(p)) for p in paths):
+                        hit = True
+                        break
+            declared = meta.get("phases")
+            if isinstance(declared, list):
+                phases = ",".join(declared)
+            else:
+                phases = declared or "all"
+            lines.append("%s :: %s :: %s%s" % (
+                norm(fp), phases, meta.get("description", ""),
+                "  [PATH-HIT]" if hit else ""))
+    return lines
 
 
 def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
@@ -320,10 +368,38 @@ def selftest():
             "an explicit KB-line doc beats its own phases: slice"
         assert s["explicit_missing"] == [norm(os.path.join(td, "gone.md"))], s
         assert narrow("NONE", [])["implement"] == []
+
+        # index: one line per doc, phases column, [PATH-HIT] marker; README-style
+        # files without frontmatter are skipped, nothing is capped or scored.
+        lines = index(td, [])
+        assert len(lines) >= 15  # every doc above, none dropped
+        auth_line = next(l for l in lines if "auth.md" in l)
+        assert " :: all :: Why sessions refresh eagerly" in auth_line
+        assert "[PATH-HIT]" not in auth_line
+        ro_line = next(l for l in lines if "reviewonly.md" in l)
+        assert " :: review :: " in ro_line
+        lines = index(td, ["src/auth/session.ts"])
+        auth_line = next(l for l in lines if "auth.md" in l)
+        assert auth_line.endswith("[PATH-HIT]"), auth_line
+        with open(os.path.join(td, "README.md"), "w", encoding="utf-8") as f:
+            f.write("no frontmatter\n")
+        assert not any("README" in l for l in index(td, []))
+
+        # harvest_paths: repo-relative only, and only paths that exist on disk
+        cwd = os.getcwd()
+        os.chdir(td)
+        try:
+            text = "see failure-modes/auth.md and bogus/never/there.cs plus notes.txt"
+            assert harvest_paths(text) == ["failure-modes/auth.md"], harvest_paths(text)
+        finally:
+            os.chdir(cwd)
     print("kb_retrieve selftest OK")
 
 
 def main(argv=None):
+    # Descriptions carry Hungarian text; a cp125x console must not abort --index.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kb-dir", default=".claude/kb")
     ap.add_argument("--task-file", help="file containing the task text (e.g. the spec)")
@@ -339,6 +415,11 @@ def main(argv=None):
     ap.add_argument("--select", action="store_true",
                     help="add a mechanical default selection (path_hits protected, "
                          "capped at 8) and the dropped-path_hit list to the output")
+    ap.add_argument("--index", action="store_true",
+                    help="print the full doc index (path :: phases :: description), "
+                         "[PATH-HIT] marking docs whose path triggers match --paths "
+                         "or a file path named in the task text; plain text, no "
+                         "scoring, no cap")
     ap.add_argument("--kb-line",
                     help="narrow mode: the review return's `KB:` line content "
                          "('none' or doc paths); with --appended, outputs the "
@@ -362,6 +443,13 @@ def main(argv=None):
             text += "\n" + f.read()
     if not os.path.isdir(args.kb_dir):
         print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
+        return
+    if args.index:
+        paths = [norm(p) for p in args.paths] + harvest_paths(text)
+        for line in index(args.kb_dir, paths):
+            print(line)
+        if paths:
+            print("# run files: " + " ".join(sorted(set(paths))))
         return
     out = retrieve(args.kb_dir, text, args.paths, args.top_n, args.phase)
     if args.select:

@@ -13,7 +13,7 @@ from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kb_retrieve import parse_frontmatter, norm
-from kb_check import check_doc, keywords, keyword_overlap, DEDUP_JACCARD
+from kb_check import check_doc, keywords, keyword_overlap, tracked_files, DEDUP_JACCARD
 
 
 def load_kb(kb_dir):
@@ -35,6 +35,9 @@ def load_kb(kb_dir):
 
 def gate(staged_dir, kb_dir, repo_root=".", today=None):
     existing = load_kb(kb_dir) if os.path.isdir(kb_dir) else {}
+    # The gate is where a dead path glob would enter the KB -- check liveness
+    # here, not only in the after-the-fact health scan.
+    tracked = tracked_files(repo_root)
     written, rejected = [], []
     for root, _dirs, files in os.walk(staged_dir):
         for name in sorted(files):
@@ -42,7 +45,7 @@ def gate(staged_dir, kb_dir, repo_root=".", today=None):
                 continue
             fp = os.path.join(root, name)
             rel = norm(os.path.relpath(fp, staged_dir))
-            problems, meta = check_doc(fp, staged_dir, repo_root, today)
+            problems, meta = check_doc(fp, staged_dir, repo_root, today, tracked)
             if meta:
                 for erel, emeta in existing.items():
                     if erel == rel:

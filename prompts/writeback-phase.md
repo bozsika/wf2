@@ -27,13 +27,18 @@ KB dir (as passed by the caller), repo root, gate script path.
    `phases:` — see `commands/init.md`'s KB README template for what it does;
    tag every doc that serves specific phases only, omit the key when the doc
    genuinely belongs everywhere.
-   Keywords route retrieval against *spec text*: write them in every language the
-   project's specs arrive in (e.g. English + Hungarian stems when tickets are
-   Hungarian) — match what sibling docs do. Keywords ≥5 chars match as word
-   prefixes, so a bare stem covers inflected forms. Use symptom vocabulary a spec
-   or ticket would actually contain (duplicat, twice, missing) — a spec never says
-   `SimpleEditors`; code identifiers are fine only as *additional* keywords, and a
-   doc whose keywords are all identifiers is unretrievable in practice.
+   **`description:` is what selects the doc** — a selection agent reads the full
+   index and picks by relevance of the description to the work, so make it name
+   the mechanism and its trigger situation in one sharp line ("X looks right but
+   does Y when Z"), never a vague topic label. **`paths:` marks ownership**: glob
+   the files this doc is about (`dir/**`, never a bare directory — the anchored
+   match makes one glob nothing) so the doc is flagged whenever a run touches
+   them. **Keywords are grep bait for failure-time lookup**, not the selector:
+   include the distinctive symptoms — error codes, exception phrasings, class
+   names (`23505`, `relation does not exist`, `CommittingValidationControllerBase`)
+   — that an implementer hitting the failure would grep for; spec-language stems
+   (bilingual where tickets are, e.g. English + Hungarian) remain welcome as
+   additional routes.
    `verified:` is the date a human or agent last confirmed the doc against the code.
    Set it to today ONLY for content you actually checked against the code this run;
    when merging into an existing doc, leave its date alone unless you re-verified the

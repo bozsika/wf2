@@ -7,11 +7,12 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kb_retrieve import parse_frontmatter, norm
+from kb_retrieve import parse_frontmatter, norm, glob_to_re
 
 VALID_FOLDERS = {"decisions", "domain", "conventions", "failure-modes"}
 SIZE_CAP_LINES = 150
@@ -35,9 +36,26 @@ def verified_age_days(meta, today=None):
     return ((today or date.today()) - stamped).days
 
 
-def check_doc(fp, kb_root, repo_root=".", today=None):
+def tracked_files(repo_root):
+    """Repo-relative tracked paths from git, or None when git is unavailable --
+    the glob-liveness check is skipped then, never guessed."""
+    try:
+        out = subprocess.run(["git", "-C", repo_root, "ls-files"],
+                             capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    return [norm(l) for l in out.stdout.splitlines() if l]
+
+
+def check_doc(fp, kb_root, repo_root=".", today=None, tracked=None):
     """Violations for one doc. kb_root is the tree the folder rule is checked
-    against (the real KB for kb_check, the staging dir for wf_gate)."""
+    against (the real KB for kb_check, the staging dir for wf_gate). tracked,
+    when given, is the repo file list for glob liveness -- a trigger glob
+    matching zero tracked files is dead (the classic case: a bare directory
+    glob with no trailing /**, which the anchored regex matches against
+    nothing)."""
     with open(fp, encoding="utf-8", errors="replace") as f:
         meta, body = parse_frontmatter(f.read())
     if meta is None:
@@ -46,6 +64,12 @@ def check_doc(fp, kb_root, repo_root=".", today=None):
     trig = meta.get("triggers") or {}
     if not isinstance(trig, dict) or not (trig.get("keywords") or trig.get("paths")):
         problems.append("missing triggers")
+    if isinstance(trig, dict) and tracked is not None:
+        for pat in trig.get("paths") or []:
+            rx = glob_to_re(pat)
+            if not any(rx.match(p) for p in tracked):
+                problems.append("dead path glob: %s (matches no tracked file -- "
+                                "a bare directory needs a trailing /**)" % pat)
     if not meta.get("refs"):
         problems.append("missing refs")
     if not meta.get("verified"):
@@ -93,6 +117,7 @@ def keyword_overlap(a, b):
 
 def scan(kb_dir, repo_root=".", residents=(), today=None):
     per_doc, metas = {}, {}
+    tracked = tracked_files(repo_root)
     for root, _dirs, files in os.walk(kb_dir):
         for name in sorted(files):
             if not name.endswith(".md"):
@@ -101,7 +126,7 @@ def scan(kb_dir, repo_root=".", residents=(), today=None):
             rel = norm(os.path.relpath(fp, kb_dir))
             if "/" not in rel:
                 continue  # files at KB root (e.g. README.md) are not docs
-            problems, meta = check_doc(fp, kb_dir, repo_root, today)
+            problems, meta = check_doc(fp, kb_dir, repo_root, today, tracked)
             if problems:
                 per_doc[rel] = problems
             if meta:
@@ -216,6 +241,19 @@ def selftest():
         assert verified_age_days({"verified": "nonsense"}, now) is None
         assert verified_age_days({}, now) is None
         assert verified_age_days({"verified": "2026-13-45"}, now) is None
+
+        # Glob liveness: a bare directory glob is dead, a /** glob is live;
+        # tracked=None (no git) skips the check entirely.
+        gd = os.path.join(kb, "failure-modes", "globs.md")
+        with open(gd, "w", encoding="utf-8") as f:
+            f.write("---\nname: globs\ndescription: d\ntriggers:\n"
+                    "  keywords: [globs_kw]\n  paths: [\"src\", \"src/**\"]\n"
+                    "refs: [\"src/x.py\"]\nverified: %s\n---\nBody.\n" % fresh)
+        probs, _ = check_doc(gd, kb, td, now, tracked=["src/x.py"])
+        assert any("dead path glob: src " in p for p in probs), probs
+        assert not any("dead path glob: src/**" in p for p in probs), probs
+        probs, _ = check_doc(gd, kb, td, now, tracked=None)
+        assert not any("dead path glob" in p for p in probs), probs
     print("kb_check selftest OK")
 
 

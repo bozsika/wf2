@@ -31,6 +31,17 @@ and/or `verify.log` after a sweep failure).
    every criterion the plan's Verification map assigns to the test tier. On retry, fix
    the findings at root cause, not symptom. A step the plan conditions on a probe
    result runs only as `probes.md` answers it — never on assumption.
+   **KB lookup, two triggers.** (a) On any unexplained error — a build failure,
+   a runtime exception, an error code, a test failing for no visible reason —
+   grep the KB for the error's distinctive string before debugging from
+   scratch (`grep -rl "<code or phrase>" <KB dir>`): failure-mode docs are keyed
+   on exactly these symptoms, and the one you need is by construction not in
+   your dispatched doc list, because no spec contains an error message.
+   (b) When the work grows beyond the plan's file list — a new seam, a file the
+   plan never named — run the dispatched index command with `--paths <the new
+   files>` and read any `[PATH-HIT]` doc it marks that you were not dispatched:
+   docs owning a file you are editing exist because someone got that file wrong
+   before.
    On any later attempt — loop retry or post-re-plan — the prior attempt's diff
    is already in the tree and is the starting point: extend and correct it,
    rewrite only what the findings or the new plan explicitly discard. Settled

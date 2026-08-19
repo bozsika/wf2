@@ -12,7 +12,7 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    `MF setup --workflow simple --spec <file>` — or `--spec-text "<the free text>"`
    when the argument is not a file; add `--user-verify` if flagged. Slug, run dir,
    `spec.md`, tree baseline and manifest in one call; `RUN` = the printed `run_dir`.
-2. **Retrieve** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <files, if the task names any> --top-n 20`; pick the relevant docs by `description` (`path_hit: true` docs dropped last and named in the report when dropped; unsure = keep; target ≤8), record the selection with `MF set-kb …`. Read the selected docs; respect the failure modes.
+2. **Retrieve** (inline): `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB" --task-file "$RUN/spec.md" --paths <files, if the task names any>` — one line per doc (`path :: phases :: description`; `[PATH-HIT]` marks docs owning files the task names). Select by description against the work, not its vocabulary: `[PATH-HIT]` docs in unless clearly irrelevant (name the rejected ones in the report); unsure = keep; a simple task typically needs ≤8. Record with `MF set-kb --docs <paths…> --coverage <matched|none>`. Read the selected docs; respect the failure modes.
 3. **Do**: `MF phase-start --phase do`. Make the change. Minimalism rules bind:
    only what the task requires; reuse existing helpers; stdlib before dependencies;
    smallest working diff; nothing speculative. Add or adjust a test when behaviour
