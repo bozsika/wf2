@@ -173,39 +173,55 @@ def harvest_paths(text):
     return sorted({norm(p) for p in HARVEST_RE.findall(text) if os.path.isfile(norm(p))})
 
 
-def index(kb_dir, paths):
+def index(kb_dir, paths, phase=None, restrict_to=None, with_keywords=False):
     """The selection agent's input: one line per doc -- `path :: phases ::
     description`, with `[PATH-HIT]` appended when a path trigger matches one of
     the run's files. No scoring, no cap: the KB is small enough to read whole,
     and every mechanical cut this replaces has silently dropped a doc a run
-    needed."""
+    needed. phase filters by the `phases:` key (untagged docs always pass);
+    restrict_to switches from a KB walk to the given already-selected files
+    (missing ones become `# missing:` comment lines); with_keywords appends the
+    trigger keywords as a fourth column -- the per-phase lazy doc lists use
+    them as read-triggers against the symbols and errors in front of the agent."""
+    if restrict_to is not None:
+        files, missing = [], []
+        for p in restrict_to:
+            (files if os.path.isfile(p) else missing).append(norm(p))
+    else:
+        files, missing = [], []
+        for root, _dirs, names in os.walk(kb_dir):
+            files += [norm(os.path.join(root, n)) for n in sorted(names)]
     lines = []
-    for root, _dirs, files in os.walk(kb_dir):
-        for name in sorted(files):
-            if not name.endswith(".md"):
-                continue
-            fp = os.path.join(root, name)
-            with open(fp, encoding="utf-8", errors="replace") as f:
-                meta, _ = parse_frontmatter(f.read())
-            if not meta:
-                continue  # README etc. -- not a doc
-            trig = meta.get("triggers") or {}
-            hit = False
-            if isinstance(trig, dict) and paths:
-                for pat in trig.get("paths") or []:
-                    rx = glob_to_re(pat)
-                    if any(rx.match(norm(p)) for p in paths):
-                        hit = True
-                        break
-            declared = meta.get("phases")
-            if isinstance(declared, list):
-                phases = ",".join(declared)
-            else:
-                phases = declared or "all"
-            lines.append("%s :: %s :: %s%s" % (
-                norm(fp), phases, meta.get("description", ""),
-                "  [PATH-HIT]" if hit else ""))
-    return lines
+    for fp in files:
+        if not fp.endswith(".md"):
+            continue
+        with open(fp, encoding="utf-8", errors="replace") as f:
+            meta, _ = parse_frontmatter(f.read())
+        if not meta:
+            continue  # README etc. -- not a doc
+        if not wanted_by(meta, phase):
+            continue
+        trig = meta.get("triggers") or {}
+        hit = False
+        if isinstance(trig, dict) and paths:
+            for pat in trig.get("paths") or []:
+                rx = glob_to_re(pat)
+                if any(rx.match(norm(p)) for p in paths):
+                    hit = True
+                    break
+        declared = meta.get("phases")
+        if isinstance(declared, list):
+            phases = ",".join(declared)
+        else:
+            phases = declared or "all"
+        kw = ""
+        if with_keywords:
+            kws = trig.get("keywords") if isinstance(trig, dict) else None
+            kw = " :: %s" % ", ".join(kws or [])
+        lines.append("%s :: %s :: %s%s%s" % (
+            fp, phases, meta.get("description", ""), kw,
+            "  [PATH-HIT]" if hit else ""))
+    return lines + ["# missing: %s" % p for p in missing]
 
 
 def retrieve(kb_dir, task_text, paths, top_n=8, phase=None):
@@ -385,6 +401,28 @@ def selftest():
             f.write("no frontmatter\n")
         assert not any("README" in l for l in index(td, []))
 
+        # index --phase: tagged docs filter, untagged always pass.
+        lines = index(td, [], phase="implement")
+        assert not any("reviewonly.md" in l for l in lines)
+        assert any("auth.md" in l for l in lines), "untagged docs pass every phase"
+        assert any("reviewonly.md" in l for l in index(td, [], phase="review"))
+
+        # index --restrict-to: only the given docs, missing ones as comments.
+        lines = index(td, [], restrict_to=[
+            os.path.join(td, "failure-modes", "auth.md"),
+            os.path.join(td, "gone.md")])
+        assert len([l for l in lines if not l.startswith("#")]) == 1
+        assert "auth.md ::" in lines[0]
+        assert lines[-1].startswith("# missing: ") and "gone.md" in lines[-1]
+
+        # index --with-keywords: fourth column, [PATH-HIT] stays the last token.
+        lines = index(td, ["src/auth/session.ts"], with_keywords=True)
+        auth_line = next(l for l in lines if "auth.md" in l)
+        assert " :: session, token  [PATH-HIT]" in auth_line, auth_line
+        assert auth_line.endswith("[PATH-HIT]")
+        ro_line = next(l for l in lines if "reviewonly.md" in l)
+        assert ro_line.endswith(" :: zzphase"), ro_line
+
         # harvest_paths: repo-relative only, and only paths that exist on disk
         cwd = os.getcwd()
         os.chdir(td)
@@ -419,7 +457,12 @@ def main(argv=None):
                     help="print the full doc index (path :: phases :: description), "
                          "[PATH-HIT] marking docs whose path triggers match --paths "
                          "or a file path named in the task text; plain text, no "
-                         "scoring, no cap")
+                         "scoring, no cap. Composes with --phase (filter by the "
+                         "phases: key), --restrict-to (index the given selected "
+                         "docs instead of walking the KB), and --with-keywords")
+    ap.add_argument("--with-keywords", action="store_true",
+                    help="with --index: append the trigger keywords as a fourth "
+                         ":: column (read-triggers for the per-phase doc lists)")
     ap.add_argument("--kb-line",
                     help="narrow mode: the review return's `KB:` line content "
                          "('none' or doc paths); with --appended, outputs the "
@@ -434,22 +477,26 @@ def main(argv=None):
     if args.kb_line is not None:
         print(json.dumps(narrow(args.kb_line, args.appended), indent=2))
         return
-    if args.restrict_to is not None:
-        print(json.dumps(restrict(args.restrict_to, args.phase), indent=2))
-        return
     text = args.task_text
     if args.task_file:
         with open(args.task_file, encoding="utf-8") as f:
             text += "\n" + f.read()
-    if not os.path.isdir(args.kb_dir):
-        print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
-        return
     if args.index:
+        if args.restrict_to is None and not os.path.isdir(args.kb_dir):
+            print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
+            return
         paths = [norm(p) for p in args.paths] + harvest_paths(text)
-        for line in index(args.kb_dir, paths):
+        for line in index(args.kb_dir, paths, args.phase, args.restrict_to,
+                          args.with_keywords):
             print(line)
         if paths:
             print("# run files: " + " ".join(sorted(set(paths))))
+        return
+    if args.restrict_to is not None:
+        print(json.dumps(restrict(args.restrict_to, args.phase), indent=2))
+        return
+    if not os.path.isdir(args.kb_dir):
+        print(json.dumps({"coverage": "none", "docs": [], "note": "kb dir missing"}))
         return
     out = retrieve(args.kb_dir, text, args.paths, args.top_n, args.phase)
     if args.select:

@@ -26,19 +26,28 @@ KB dir (as passed by the caller), repo root, gate script path.
    Inline `[a, b]` lists only. Body ≤150 lines, dense, no filler.
    `phases:` — see `commands/init.md`'s KB README template for what it does;
    tag every doc that serves specific phases only, omit the key when the doc
-   genuinely belongs everywhere.
+   genuinely belongs everywhere. **`plan` gates phase-0 visibility**: a doc that
+   constrains design choices — what approach is possible or forbidden,
+   architecture, domain semantics, placement conventions — must list `plan` or
+   the plan phase never sees it; a doc about implementation mechanics (how to
+   edit safely, timing traps, verification quirks) must NOT list `plan`, so the
+   spec-time selection stays lean. When in doubt: conventions/decisions/domain
+   lean toward including `plan`, failure modes lean toward omitting it (the
+   post-plan rerun catches those).
    **`description:` is what selects the doc** — a selection agent reads the full
    index and picks by relevance of the description to the work, so make it name
    the mechanism and its trigger situation in one sharp line ("X looks right but
    does Y when Z"), never a vague topic label. **`paths:` marks ownership**: glob
    the files this doc is about (`dir/**`, never a bare directory — the anchored
    match makes one glob nothing) so the doc is flagged whenever a run touches
-   them. **Keywords are grep bait for failure-time lookup**, not the selector:
-   include the distinctive symptoms — error codes, exception phrasings, class
-   names (`23505`, `relation does not exist`, `CommittingValidationControllerBase`)
-   — that an implementer hitting the failure would grep for; spec-language stems
-   (bilingual where tickets are, e.g. English + Hungarian) remain welcome as
-   additional routes.
+   them. **Keywords are read-triggers, not the selector**: they ride the
+   per-phase doc lists (implement and review read a doc's body when a keyword
+   matches what is on their screen) and serve failure-time grep. Include the
+   distinctive identifiers and symptoms — type and member names, attributes,
+   error codes, exception phrasings (`23505`, `relation does not exist`,
+   `CommittingValidationControllerBase`) — that an agent inside the trap would
+   have in front of it; spec-language stems (bilingual where tickets are, e.g.
+   English + Hungarian) remain welcome as additional routes.
    `verified:` is the date a human or agent last confirmed the doc against the code.
    Set it to today ONLY for content you actually checked against the code this run;
    when merging into an existing doc, leave its date alone unless you re-verified the

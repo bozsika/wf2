@@ -116,18 +116,22 @@ overwrite.
       ---
       Dense technical body.
 
-      phases: (optional) names the loop phases the doc serves — implement,
-      review. Selected docs ride in context on every call of each
-      listed phase's dispatches; a doc without the key rides them all. Tag
-      docs that serve specific phases only.
+      phases: (optional) names the phases the doc serves — plan, implement,
+      review. A doc without the key serves them all. `plan` gates spec-time
+      selection: a doc that constrains design choices (architecture, domain
+      semantics, conventions, design-invalidating failure modes) must list
+      it or the plan phase never sees the doc; implementation-mechanics
+      docs must not, so spec-time selection stays lean — they enter via the
+      post-plan rerun. implement/review docs ride those phases' doc lists.
 
-      Selection is by description: a selection agent reads the full doc index
+      Selection is by description: a selection agent reads the doc index
       (path :: phases :: description) and picks by relevance, so the
       description line carries the doc's fate. paths: globs mark the files
       the doc owns (always dir/** — a bare directory matches nothing) and
-      flag it whenever a run touches them. keywords: serve failure-time
-      grep — put the distinctive symptoms (error codes, exception phrasings,
-      identifiers) there.
+      flag it whenever a run touches them. keywords: are read-triggers —
+      implement/review load a doc's body when a keyword matches what they
+      see — and failure-time grep bait: put the distinctive identifiers and
+      symptoms (type/member names, error codes, exception phrasings) there.
 
 Then sanity-run:
 `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_retrieve.py" --kb-dir .claude/kb --task-text smoke`

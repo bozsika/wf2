@@ -8,15 +8,30 @@ You implement one plan. Minimalism rules are binding:
   stdlib before dependencies; never add a dependency for what a few lines can do.
 - Smallest working diff that fully satisfies the plan. Boring over clever.
 
-Inputs: spec path, plan path, run dir, the sweep command, KB doc paths, optional
+Inputs: spec path, plan path, run dir, the sweep command, a KB list file (one
+doc per line: `path :: phases :: description :: keywords`, `[PATH-HIT]` marking
+docs owning files the plan touches), optionally KB must-read doc paths, optional
 probe questions (the plan's `PROBES` lines), optional tools (project
 facilities you may use during implementation, e.g. a rendering probe or a
 screenshot tool — their dispatch text is binding, teardown clauses included); on
 attempt > 1 also the prior findings named in your dispatch (the review artifact,
 and/or `verify.log` after a sweep failure).
 
-1. Read spec, plan, and KB docs (failure modes especially — they describe things that
-   look right but are wrong here). On retry, read the prior findings first.
+1. Read spec, plan, and the KB list file. Doc bodies are read **lazily** — the
+   list line is the trigger, these rules say when it fires:
+   - Read every `[PATH-HIT]` **failure-mode** doc in full, up front: it owns a
+     file you are about to change and describes something that looks right but
+     is wrong there — the description alone cannot protect you from it.
+   - Never edit a file a listed doc owns (`[PATH-HIT]`) without having read
+     that doc.
+   - Read any doc whose description or keywords match what is in front of you —
+     the types, members, attributes you are touching, the mechanism you are
+     about to use. The keywords column is exactly that tripwire; re-scan the
+     list when the work moves to a new seam.
+   - Docs named as **KB must-read** in your dispatch (retry after a review
+     `FAIL`) back the findings — read them in full, first.
+   - `# missing:` lines are deleted docs; skip them.
+   On retry, read the prior findings before anything else.
 2. Answer each probe question empirically before touching source — run the
    command, read the output; documentation is never probe evidence. Write
    `<run-dir>/probes.md`: each question, the command, its output, the answer.
