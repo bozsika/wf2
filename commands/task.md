@@ -123,8 +123,9 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
     changed files beat the plan's forecast, and findings text matches docs the spec never
     did. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/review-<A>.md`, the
     index script invocation carrying `--paths <the `changed` list from `python
-    "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>`, and Already selected: <the current
-    selected list>. Append the returned docs (`MF set-kb --append`); drop any `Drop:`
+    "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>` and **no `--phase`** — the
+    implement-time failure modes this rerun exists to find are hidden from the
+    plan-scoped view — and Already selected: <the current selected list>. Append the returned docs (`MF set-kb --append`); drop any `Drop:`
     paths (`MF set-kb --remove`). The selected set changed: **regenerate
     `$RUN/kb-implement.md` and `$RUN/kb-review.md`** per the Per-phase doc lists step.
   - **Narrowed doc lists** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-line "<the review return's `KB:` line content>" --appended <newly appended paths…>` — prints the implement and review retry must-read lists (the reviewer's explicit call rides as-is into both; appended docs filter per phase; missing files are dropped and reported). These ride the retry dispatches as `KB must-read:` alongside the list files. `KB: none` with nothing appended → the retry runs on the findings file and the list files alone. A `FAIL` return **missing** the `KB:` line is a reviewer slip — dispatch with the list files only rather than silently stripping all KB context. A `SWEEP-FAIL` re-dispatch changes nothing here: list files, no must-read.
