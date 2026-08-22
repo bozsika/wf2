@@ -4,7 +4,10 @@ description: Report metrics over all workflow runs
 
 # /wf:metrics
 
-1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_metrics.py" --runs-dir .claude/wf/runs`.
+1. Run `python "${CLAUDE_PLUGIN_ROOT}/scripts/wf_metrics.py" --runs-dir .claude/wf/runs
+   --token-budget 200000`. The 100k default was calibrated against the manifest's
+   under-reporting figure; transcript-derived peaks run ~2x that, so the default
+   flags the majority of phases and the violation list carries no signal.
    When config `archive_dir` is set, pass it as a second `--runs-dir` value
    (`--runs-dir .claude/wf/runs <archive_dir>`) — done runs live there, so omitting
    it reports only in-flight and failed work and every rate comes out wrong.

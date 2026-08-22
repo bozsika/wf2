@@ -65,6 +65,17 @@ and/or `verify.log` after a sweep failure).
 4. Run the tests you wrote or touched; make them pass before returning. Tests in
    this phase always run with a full build — never `--no-build` — and any probe
    that edits source ends with a rebuild before its test results are trusted.
+   **A test that cannot fail is not a test.** Before returning, walk every
+   conditional arm you added and every test-tier criterion, and name the test
+   that goes red when that behaviour line is reverted — an arm no test
+   discriminates, a criterion asserted on a value the code never reads, an
+   initial-state check that nulls the field it is meant to discriminate on.
+   Where naming one is not obvious, revert the line and run the test. This is
+   the single most common reason an attempt comes back.
+   **Batch your tool calls.** Every API round-trip re-reads your whole context,
+   so cost is calls x context, not context alone: issue independent reads,
+   greps and edits together in one message, grep once across many files rather
+   than once per file, and never re-read a file you just wrote.
 5. **Sweep — your exit gate.** Run the sweep command named in your dispatch once
    the tests pass: one call, foreground, maximum explicit Bash timeout.
    It runs the project's full `verify_commands` (build, full test suite, smoke),
@@ -80,6 +91,9 @@ and/or `verify.log` after a sweep failure).
    the tool's dispatch text, teardown included. Capture evidence only: you shoot,
    the review phase judges — never grade your own layout, and never fix anything
    based on what you see without re-running the sweep afterwards.
+   On a retry driven by a screenshot finding, compare the new capture against the
+   prior attempt's byte for byte before returning: identical bytes mean the fix
+   did not reach what renders, whatever the diff says.
 7. If the plan is unimplementable as written, do not improvise around it.
 8. Before returning `DONE`, reconcile the plan against what you actually shipped:
    walk the plan's Create/Modify entries and every artefact it names. Each one is

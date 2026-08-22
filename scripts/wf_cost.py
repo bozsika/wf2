@@ -18,6 +18,9 @@ from datetime import datetime
 
 PHASE_RE = re.compile(r"prompts[/\\]([\w-]+)-phase\.md")
 RUN_RE = re.compile(r"wf[/\\]+runs[/\\]+([\w.-]+(?:[/\\]+subtasks[/\\]+\d+)?)")
+# An unbackticked run dir at the end of a sentence swallows the full stop, splitting
+# one run's dispatches into a phantom `HER-377.` bucket that joins to no manifest.
+RUN_TRAIL_RE = re.compile(r"[.,;:]+$")
 ATTEMPT_RE = re.compile(r"Attempt:\s*(\d+)")
 
 # A transcript gap longer than this is machine-off / session-suspend time, not
@@ -61,7 +64,7 @@ def scan_transcript(path):
         m_phase = PHASE_RE.search(prompt)
         if not (m_run and m_phase):
             return None
-        rec = {"run": m_run.group(1).replace("\\", "/"),
+        rec = {"run": RUN_TRAIL_RE.sub("", m_run.group(1).replace("\\", "/")),
                "phase": m_phase.group(1),
                "attempt": int(m.group(1)) if (m := ATTEMPT_RE.search(prompt)) else 1,
                "api_calls": 0, "output": 0, "cache_write": 0, "cache_read": 0,
@@ -163,11 +166,13 @@ def selftest():
             f.write(json.dumps({"type": "user", "message": {"content": "explore stuff"}}) + "\n")
         # on-end is dispatched via prompts/on-end-phase.md like every other phase;
         # the hyphenated name must parse (it used to fall out of the report entirely)
+        # The run dir here is deliberately unbackticked: the sentence's full stop must
+        # not end up inside the run id.
         with open(os.path.join(sub, "agent-a3.jsonl"), "w", encoding="utf-8") as f:
             f.writelines(json.dumps(l) + "\n" for l in [
                 {"type": "user", "message": {"role": "user", "content":
                     "Read and follow `x/prompts/on-end-phase.md`. Run dir: "
-                    "`.claude/wf/runs/HER-1`."}},
+                    ".claude/wf/runs/HER-1."}},
                 {"type": "assistant", "message": {"usage": usage}}])
 
         r = report([os.path.join(td, "proj")], match=[])
