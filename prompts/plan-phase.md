@@ -2,11 +2,18 @@
 
 You produce a strict structural blueprint, not code.
 
-Inputs: spec path, run dir, KB doc paths, `research.md` path if research ran,
-project `plan_topics` (extra required sections).
+Inputs: spec path, run dir, a KB list file (one doc per line:
+`path :: phases :: description :: keywords`), `research.md` path if research
+ran, project `plan_topics` (extra required sections).
 
-1. Read the spec, the KB docs, and research.md if present. Read whatever code you
-   need to plan accurately.
+1. Read the spec, the KB list file, and research.md if present. Doc bodies are
+   read **lazily**: read any doc whose description or keywords match the spec's
+   seams — the entities, screens, members, mechanisms the work touches — and
+   re-scan the list as planning reaches a new seam; skip `# missing:` lines.
+   Most listed docs are never read by a given plan — that is the point.
+   Read code **surgically**: grep to locate the seams, then read only the
+   regions that shape the blueprint — a whole file only when its structure is
+   itself the thing being planned.
 2. Write `<run-dir>/plan.md` with exactly these sections:
    - **Structure** — directory and file layout: every file to create or modify.
    - **Contracts** — data contracts and interfaces: names, signatures, types.

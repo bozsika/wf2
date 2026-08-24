@@ -76,6 +76,11 @@ and/or `verify.log` after a sweep failure).
    so cost is calls x context, not context alone: issue independent reads,
    greps and edits together in one message, grep once across many files rather
    than once per file, and never re-read a file you just wrote.
+   **Batch the fix-test cycle the same way.** A red run usually names several
+   defects: fix all of them before rebuilding, never one rebuild per fix. While
+   iterating, run the narrowest test filter that covers what you changed
+   (`--filter` on the affected fixture); the full suite belongs to the sweep,
+   not to every iteration.
 5. **Sweep — your exit gate.** Run the sweep command named in your dispatch once
    the tests pass: one call, foreground, maximum explicit Bash timeout.
    It runs the project's full `verify_commands` (build, full test suite, smoke),
@@ -98,7 +103,11 @@ and/or `verify.log` after a sweep failure).
 8. Before returning `DONE`, reconcile the plan against what you actually shipped:
    walk the plan's Create/Modify entries and every artefact it names. Each one is
    either delivered, or recorded in `<run-dir>/deviations.md` with the reason it
-   was not. A promised deliverable that is silently absent is the failure this
+   was not. Write the step-4 walk down as a **Verification** section in
+   `deviations.md`: one line per test-tier criterion and per new conditional or
+   narrowing branch, naming the test that goes red when it is reverted. A line
+   you cannot fill in is a missing test, not a line to skip — the walk kept in
+   your head is the walk review keeps failing. A promised deliverable that is silently absent is the failure this
    step exists to catch — "out of scope for this pass" is a valid reason, but it
    has to be written down, not assumed.
 

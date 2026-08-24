@@ -41,6 +41,10 @@ Checklist — every dimension, findings with file:line:
 4. **Over-engineering** — unneeded abstractions, speculative flexibility,
    reinvented stdlib or existing helpers, dead code. Flag for deletion.
 5. **Tests** — do they exercise the changed behaviour? Would they fail if it broke?
+   Start from `deviations.md`'s **Verification** section (implement's
+   criterion→test map): spot-check its claims rather than re-deriving the map;
+   a missing section, an unfilled line, or a named test that would stay green
+   on revert is a finding.
 6. **Screenshots** — when the Verification map assigns criteria to the
    screenshot tier: judge `<run-dir>/screenshots/*.png` against them with fresh
    eyes — the implementer captured but never graded them. A mapped criterion

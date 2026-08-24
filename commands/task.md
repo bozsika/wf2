@@ -51,9 +51,11 @@ Run only when coverage is `none` and the task is non-trivial, or the spec flags 
 
 ## Phase 2 — Plan
 
-`MF phase-start --phase plan`; dispatch:
+`MF phase-start --phase plan`; dispatch — the plan gets a lazy *list file* like the
+loop phases, not doc bodies (generate it first:
+`python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB" --restrict-to <selected paths…> --phase plan --with-keywords > "$RUN/kb-plan.md"`):
 
-> Read and follow `$PROMPTS/plan-phase.md`. Spec: `$RUN/spec.md`. Run dir: `$RUN`. KB docs: <paths>. Research: `$RUN/research.md` if present. Plan topics: <config `plan_topics`>.
+> Read and follow `$PROMPTS/plan-phase.md`. Spec: `$RUN/spec.md`. Run dir: `$RUN`. KB list: `$RUN/kb-plan.md`. Research: `$RUN/research.md` if present. Plan topics: <config `plan_topics`>.
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
