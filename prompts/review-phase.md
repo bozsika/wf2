@@ -80,6 +80,20 @@ finding as a warning instead — never loop on your own fix. List every applied
 edit under a `## Fixed inline` heading in the artifact, file:line plus one line
 each; an unlisted edit is an unreviewable change.
 
+**Test-gap inline fixes.** A check-5 finding whose entire fix lives in test
+projects — a missing test, an assert that would stay green on revert — is also
+inline-fixable, but only when the production code it covers is judged correct:
+write or strengthen the test yourself instead of spending an implement attempt
+on it. Production files stay strictly out of bounds; if the test cannot be
+written without touching product code (a missing seam, an unreachable
+internal), the finding stays a `FAIL`. Then re-run the sweep. If your new test
+goes red, that is not the text-lane's revert-and-warn case — a red test here is
+proof of a real defect: verdict `FAIL`, keep the failing test in the tree as
+ready-made evidence for the retry, and never edit the test to make it pass.
+List each test under `## Fixed inline` with one line naming the behaviour its
+assert would catch on revert — that line is the substitute for the independent
+review your own test never gets.
+
 A warning is, by definition, something no further attempt should be spent on this
 run — deferrable to the project's knowledge writeback or a later task. If a finding
 must be fixed before this run ships and is not inline-fixable, it belongs in a
