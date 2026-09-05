@@ -18,7 +18,7 @@ def git(*args, env=None):
     # quotePath=false: git otherwise octal-escapes non-ASCII paths and quotes
     # them, which breaks path-set comparison against the baseline file.
     r = subprocess.run(("git", "-c", "core.quotePath=false") + args,
-                       capture_output=True, text=True, env=env)
+                       capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0:
         raise SystemExit("git %s failed: %s" % (args[0], r.stderr.strip()))
     return r.stdout
@@ -87,14 +87,15 @@ def cmd_changed(a):
     print(json.dumps(compute_changed(a.run_dir), indent=2))
 
 
-def cmd_tree_hash(a):
+def tree_hash():
     """Content hash of the working tree via a throwaway index: stable across a
     commit (HEAD moves, the materialized tree does not), which is exactly the
     'compare content, not commits' check the epic skip rule needs. Workflow
     bookkeeping (`.claude/wf`: manifests, verify logs, smoke state) is excluded --
     the manifest is written between recording a hash and comparing against it
     (including by the very call that stores the hash), so including it would make
-    every comparison unequal and the skip rule dead code."""
+    every comparison unequal and the skip rule dead code. The tree object is
+    persisted by write-tree, so two recorded hashes can be diffed later."""
     fd, tmp = tempfile.mkstemp(prefix="wfidx")
     os.close(fd)
     os.unlink(tmp)  # git refuses a zero-byte index file; absent is fine
@@ -102,10 +103,49 @@ def cmd_tree_hash(a):
     try:
         git("add", "-A", env=env)  # empty index + add -A = full worktree snapshot
         git("rm", "--cached", "-r", "-q", "--ignore-unmatch", ".claude/wf", env=env)
-        print(git("write-tree", env=env).strip())
+        return git("write-tree", env=env).strip()
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def cmd_tree_hash(a):
+    print(tree_hash())
+
+
+COMMENT_PREFIXES = ("//", "/*", "*", "*/", "#", "<!--", "-->")
+PROSE_EXT = (".md", ".txt")
+
+
+def classify_delta(since):
+    """Diff the recorded swept tree against the tree now, and say whether every
+    changed line is comment or prose: the case where re-running a test suite
+    proves nothing. A binary change or any non-comment source line flips it."""
+    now = tree_hash()
+    if since == now:
+        return {"since": since, "now": now, "files": [], "comment_only": True, "code_lines": []}
+    patch = git("diff-tree", "-r", "-p", "--no-color", since, now)
+    files, code_lines, path = [], [], None
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            path = line.split(" b/", 1)[1]
+            files.append(path)
+            continue
+        if line.startswith("Binary files"):
+            code_lines.append("%s: binary" % path)
+            continue
+        if not line or line[0] not in "+-" or line.startswith(("+++", "---")):
+            continue
+        body = line[1:].strip()
+        if not body or path.lower().endswith(PROSE_EXT) or body.startswith(COMMENT_PREFIXES):
+            continue
+        code_lines.append("%s: %s" % (path, line))
+    return {"since": since, "now": now, "files": files,
+            "comment_only": not code_lines, "code_lines": code_lines[:20]}
+
+
+def cmd_delta(a):
+    print(json.dumps(classify_delta(a.since), indent=2))
 
 
 def cmd_stage(a):
@@ -179,6 +219,20 @@ def selftest():
             with open("runfile.txt", "w") as f:
                 f.write("y\n")
             assert th() != h1, "a content edit must change the hash"
+            # delta: a prose/comment-only change classifies as comment_only,
+            # a code line does not; untracked additions are seen too.
+            h2 = th()
+            with open("notes.md", "w") as f:
+                f.write("prose\n")
+            with open("src.cs", "w") as f:
+                f.write("// just a comment\n")
+            d = classify_delta(h2)
+            assert d["comment_only"] and sorted(d["files"]) == ["notes.md", "src.cs"], d
+            with open("src.cs", "a") as f:
+                f.write("int x = 1;\n")
+            d = classify_delta(h2)
+            assert not d["comment_only"] and d["code_lines"] == ["src.cs: +int x = 1;"], d
+            assert classify_delta(th())["comment_only"], "no change is comment-only"
 
             # stage: run-changed file staged, pre-dirty file left alone.
             subprocess.run(["git", "reset", "-q"], check=True)
@@ -232,6 +286,10 @@ def main(argv=None):
 
     p = sub.add_parser("tree-hash", help="content-only hash of the working tree")
     p.set_defaults(func=cmd_tree_hash)
+
+    p = sub.add_parser("delta", help="files changed since a recorded tree hash, and whether only comments/prose changed")
+    p.add_argument("--since", required=True, help="tree hash a sweep recorded")
+    p.set_defaults(func=cmd_delta)
 
     p = sub.add_parser("stage", help="git add the changed-since-baseline paths plus --extra")
     p.add_argument("--run-dir", required=True)

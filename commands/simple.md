@@ -27,7 +27,7 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    Otherwise `MF phase-start --phase verify`, then one call — never per-entry round-trips:
    `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"` (writes `verify.log`, fail-fast, runs
    config `verify_teardown` on every path; the `pass` field decides; maximum Bash timeout —
-   it contains the build). Pass → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
+   it contains the build). Pass → with config `verify_final_commands` non-empty, also `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --stage final` (the once-per-run checks; its `verify-final.json` `pass` field decides the same way). Both green → `MF phase-end --phase verify --status pass` and `MF set-verification --source auto`. Fail → fix once and re-verify; still failing → `MF phase-end --phase verify --status fail`, `MF set-status --status skipped`, report, stop.
 5. **Writeback** — only if the run surfaced knowledge the code cannot express
    (most simple runs do not): `MF phase-start --phase writeback`; follow
    `${CLAUDE_PLUGIN_ROOT}/prompts/writeback-phase.md` yourself (KB dir: `$KB`) — draft to

@@ -28,6 +28,8 @@ overwrite.
           "writeback": "wf-cheap"
         },
         "verify_commands": [],
+        "verify_quick_commands": [],
+        "verify_final_commands": [],
         "verify_teardown": [],
         "auto_commit": false,
         "no_stops": false,
@@ -51,7 +53,14 @@ overwrite.
   `verify_commands` is the sweep (`wf_verify.py`) the implement phase runs as
   its exit gate and epic integrate-verify re-runs across subtasks;
   `phase_tools.verify` names tools for integrate-verify only.
-  `verify_teardown` entries run after every sweep,
+  `verify_quick_commands` (`wf_verify.py --stage quick`) is what a comment-only
+  edit still has to pass — typically encoding checks plus the build, never the
+  test suite; the review phase runs it instead of the full sweep when
+  `wf_tree.py delta` proves its inline fixes changed no code line. Leave it empty
+  and comment-only edits get the full sweep. `verify_final_commands`
+  (`--stage final`) are the once-per-run checks — a host boot — that the
+  orchestrator runs after review passes, so the implement loop never pays for
+  them per attempt. `verify_teardown` entries run after every sweep and stage,
   pass or fail, exit codes ignored — put host/process cleanup here so teardown
   is a script guarantee rather than agent discipline.
   `auto_commit` true makes runs commit their own changes (per subtask on

@@ -20,7 +20,7 @@ Shorthand below: `SCRIPTS` = `${CLAUDE_PLUGIN_ROOT}/scripts`, `PROMPTS` = `${CLA
 
 ## Setup
 
-1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `verify_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
+1. Load `.claude/wf/config.json` if it exists. Defaults: `loop_limit` 3, `verify_commands` [], `verify_quick_commands` [], `verify_final_commands` [], `plan_topics` [], `phase_tools` {}, `phase_agents` {}, `kb_dir` `.claude/kb`, `auto_commit` false, `no_stops` false. Project values win. `KB` = the resolved `kb_dir`.
 2. `MF setup --workflow task --spec <spec file> --loop-limit <loop_limit>` — add `--user-verify` if flagged. One call: derives the slug from the spec's `**Ticket:**` line (ids joined, e.g. `HER-262-263-265-266`; else `<YYYY-MM-DD>-<short-slug>` from the subject), creates the run dir under `.claude/wf/runs/`, copies the spec to `spec.md`, snapshots the tree baseline (`pre-run-tree.txt`), writes the manifest. `RUN` = the printed `run_dir`. Then the **dirty-tree preflight**: run `git status --porcelain`. Pre-dirty *non-source* paths (docs, run bookkeeping, unrelated config) are not a blocker — the stage step excludes them and the report names them. Pre-dirty **source paths that plausibly belong to this spec's area** are a blocker: they are an earlier, abandoned attempt at the same work, and every downstream phase that reads the tree (decompose, plan, implement, review) will treat that discarded design as the product's current state and defend it as a requirement. Escalate before phase 0: default (`no_stops` false) → `set-status waiting_user --kind escalation`, ask the user to commit, stash, or discard those paths, stop; `no_stops` true → decide-and-log per the loop-gate rule (`git stash push -- <those paths>` is the reversible default), record it in `escalation-answer.md`. Either way, once the paths are cleaned, re-snapshot the baseline (`python "$SCRIPTS/wf_tree.py" baseline --run-dir "$RUN"`) before phase 0 — the setup-time baseline still lists them as pre-dirty, and a stale baseline makes the stage step silently drop this run's later changes to those same files.
 
 ## Phase 0 — Retrieve (subagent)
@@ -83,8 +83,8 @@ skip them.
 
 The loop is 3→4→5 only. Research and planning never rerun inside it; retrieval reruns only as the loop gate's failure rerun below.
 
-**3 Implement** — `MF phase-start --phase implement --attempt A`. On A > 1, delete `$RUN/verify.json` first (never `verify.log` — that is the retry's findings input): the downgrade rule below reads that file, and a green verdict left by a prior attempt must not vouch for a tree the retry is about to change. Dispatch:
-> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB list: `$RUN/kb-implement.md`; on A > 1 after a review `FAIL`, additionally KB must-read: <the narrowed implement list from the loop gate — those back the findings, read them in full>. KB dir: `$KB` (index: `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB"`). Sweep: `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"`. Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Prior findings (A > 1): whichever exist of `$RUN/review-<A-1>.md` and `$RUN/verify.log`.
+**3 Implement** — `MF phase-start --phase implement --attempt A`. On A > 1, delete `$RUN/verify.json` and `$RUN/verify-final.json` first (never the `.log` files — they are the retry's findings input): the downgrade rule below reads that file, and a green verdict left by a prior attempt must not vouch for a tree the retry is about to change. Dispatch:
+> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB list: `$RUN/kb-implement.md`; on A > 1 after a review `FAIL`, additionally KB must-read: <the narrowed implement list from the loop gate — those back the findings, read them in full>. KB dir: `$KB` (index: `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB"`). Sweep: `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN"`. Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Prior findings (A > 1): whichever exist of `$RUN/review-<A-1>.md`, `$RUN/verify.log` and `$RUN/verify-final.log`.
 
 The sweep is implement's exit gate: it runs every `verify_commands` entry, writes `$RUN/verify.log` and `$RUN/verify.json`, and guarantees `verify_teardown` on every path. After the return, read `$RUN/verify.json` (run bookkeeping, not code): a `DONE` whose `verify.json` is missing or carries `pass: false` is downgraded to `SWEEP-FAIL` — the file is the verdict, the return is only the claim. A dispatch that ends with no usable return at all → run config `verify_teardown` yourself before anything else (a dying sweep can orphan a host that locks the binaries every later build needs).
 `MF phase-end` accordingly: `DONE` (with `verify.json` green) → `--status pass`; `SWEEP-FAIL` → `--status fail`, then the loop gate; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
@@ -108,7 +108,15 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   changed no files and the hash names implement's swept tree; a `PASS` carrying
   `Fixed inline: <n>` means the reviewer edited and re-swept, so first read `$RUN/verify.json`
   and downgrade a missing or red file to `SWEEP-FAIL` exactly as in phase 3 — the reviewer's
-  edits are code changes and its sweep is what vouches for them. Either way the hash computed
+  edits are code changes and its sweep is what vouches for them; `Fixed inline: <n>
+  (comment-only)` means the reviewer proved the delta had no code line and ran the quick
+  stage, so the file to read is `$RUN/verify-quick.json` instead. Then, with config
+  `verify_final_commands` non-empty, run the once-per-run stage yourself: `python
+  "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --stage final` — foreground, maximum explicit
+  Bash timeout; it writes `$RUN/verify-final.json` and `.log`. A red or missing
+  `verify-final.json` is a `SWEEP-FAIL` that goes back to phase 3 with A+1 (findings:
+  `$RUN/verify-final.log`) — the loop's sweeps deliberately skip these checks per attempt.
+  Only after it is green: `MF set-verification …`. Either way the hash computed
   now names a swept tree and lets an epic's integrate-verify skip a provably redundant
   re-sweep. → Phase 6. A `PASS` with warnings is a pass: warnings
   ride the writeback (pass them as `Lessons:`) or the next task — never spend an implement

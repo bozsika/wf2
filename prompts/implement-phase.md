@@ -83,13 +83,18 @@ and/or `verify.log` after a sweep failure).
    not to every iteration.
 5. **Sweep — your exit gate.** Run the sweep command named in your dispatch once
    the tests pass: one call, foreground, maximum explicit Bash timeout.
-   It runs the project's full `verify_commands` (build, full test suite, smoke),
+   It runs the project's full `verify_commands` (build, full test suite),
    is fail-fast, runs the configured teardown on every path, and writes
    `verify.log` and `verify.json` into the run dir — the orchestrator reads
    `verify.json`'s `pass` field, so a `DONE` return with a red sweep is caught,
    not trusted. A failure is this attempt's own defect, even in a test you never
    touched: diagnose it from the log, fix it at root cause, re-run until green.
    If you cannot get it green, return `SWEEP-FAIL` instead of `DONE`.
+   The once-per-run checks (`verify_final_commands`, typically a host boot) are
+   not in your sweep: the orchestrator runs them after review. A retry whose
+   prior findings name `verify-final.log` is fixing one of those — reproduce it
+   with the matching probe tool from your dispatch before the sweep, since the
+   sweep alone cannot confirm the fix.
 6. **Visual evidence** — only when the plan's Verification map assigns criteria
    to the screenshot tier and your dispatch names a screenshot tool. After the
    sweep is green, capture the named screens into `<run-dir>/screenshots/` per

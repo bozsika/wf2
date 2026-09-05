@@ -72,10 +72,14 @@ before writing the artifact. The boundary is behavioural surface, not size:
 anything that changes what executes (a guard, an attribute, an operator, an
 initialisation order) is not inline-fixable no matter how small. After your
 edits — only when your verdict is `PASS`: a `FAIL`'s implement retry re-sweeps
-the tree anyway, your edits included — re-run the sweep command named in your
-dispatch; even a comment-only edit can go red (encoding, captions). If the
+the tree anyway, your edits included — classify them: `python "$SCRIPTS/wf_tree.py"
+delta --since <the `tree_hash` in `<run-dir>/verify.json`>`. `comment_only`
+true → run the sweep command with `--stage quick` (encoding and build; a
+comment can still break a documentation build) and return `Fixed inline: <n>
+(comment-only)`; false → run the full sweep command. A delta with no
+`tree_hash` to compare against (older `verify.json`) is a full sweep. If the
 sweep fails on your edit, revert
-the edit, re-run the sweep to restore a green `verify.json`, and record the
+the edit, re-run the same sweep to restore a green verdict file, and record the
 finding as a warning instead — never loop on your own fix. List every applied
 edit under a `## Fixed inline` heading in the artifact, file:line plus one line
 each; an unlisted edit is an unreviewable change.
@@ -86,7 +90,8 @@ inline-fixable, but only when the production code it covers is judged correct:
 write or strengthen the test yourself instead of spending an implement attempt
 on it. Production files stay strictly out of bounds; if the test cannot be
 written without touching product code (a missing seam, an unreachable
-internal), the finding stays a `FAIL`. Then re-run the sweep. If your new test
+internal), the finding stays a `FAIL`. Then re-run the full sweep — a test is
+code, never the quick lane. If your new test
 goes red, that is not the text-lane's revert-and-warn case — a red test here is
 proof of a real defect: verdict `FAIL`, keep the failing test in the tree as
 ready-made evidence for the retry, and never edit the test to make it pass.
