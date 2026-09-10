@@ -40,10 +40,15 @@ def run_cmd(cmd, log_path):
         log.write("=== %s\n" % cmd)
         log.flush()
         t0 = time.monotonic()
+        # A detached sweep has no console, so each child would otherwise allocate a
+        # visible one and steal focus; CREATE_NO_WINDOW keeps the whole chain headless.
+        kw = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         if bash:
-            r = subprocess.run([bash, "-c", cmd], stdout=log, stderr=subprocess.STDOUT)
+            r = subprocess.run([bash, "-c", cmd], **kw)
         else:
-            r = subprocess.run(cmd, shell=True, stdout=log, stderr=subprocess.STDOUT)
+            r = subprocess.run(cmd, shell=True, **kw)
         return {"cmd": cmd, "exit": r.returncode,
                 "seconds": round(time.monotonic() - t0, 1)}
 
