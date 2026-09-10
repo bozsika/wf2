@@ -86,6 +86,12 @@ overwrite.
       Read and follow the phase skill file named in your prompt, exactly. Return at
       most ~300 tokens; the artifacts you write carry the detail.
 
+      A foreground Bash call past its timeout is moved to the background by the
+      harness, and a background task dies when your turn ends — no notification
+      can reach you. Never `run_in_background`; a command that may outlast one
+      call (the sweep) is started detached (`wf_verify.py --detach`) and polled
+      with bounded foreground `--wait` calls until it reports a verdict.
+
   `wf-deep.md`: same, with `name: wf-deep`, `model: opus`, `effort: high` — for
   the phases where an error is expensive (a wrong plan escalates; a missed bug
   in review costs a full implement retry). `wf-cheap.md`: same, with

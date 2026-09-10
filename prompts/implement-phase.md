@@ -82,12 +82,20 @@ and/or `verify.log` after a sweep failure).
    (`--filter` on the affected fixture); the full suite belongs to the sweep,
    not to every iteration.
 5. **Sweep — your exit gate.** Run the sweep command named in your dispatch once
-   the tests pass: one call, foreground, maximum explicit Bash timeout.
-   It runs the project's full `verify_commands` (build, full test suite),
-   is fail-fast, runs the configured teardown on every path, and writes
+   the tests pass. It runs the project's full `verify_commands` (build, full test
+   suite), is fail-fast, runs the configured teardown on every path, and writes
    `verify.log` and `verify.json` into the run dir — the orchestrator reads
    `verify.json`'s `pass` field, so a `DONE` return with a red sweep is caught,
-   not trusted. A failure is this attempt's own defect, even in a test you never
+   not trusted. The sweep can outlast one tool call, and the harness turns a
+   foreground call past its timeout into a background task that dies with your
+   turn — which is why the command is `--detach`: it starts the sweep as a
+   process nothing of yours owns and waits up to its budget. Exit 0 → read the
+   verdict. Exit 3 → the sweep is still running: call again with `--wait`
+   (foreground, same timeout), as many times as it takes. Exit 2 → the sweep
+   died; treat as a failure and diagnose from the log. Never `run_in_background`,
+   never `Monitor`, never end your turn with the sweep unfinished — a "waiting for
+   the notification" return is a failed attempt, no notification can reach you.
+   A failure is this attempt's own defect, even in a test you never
    touched: diagnose it from the log, fix it at root cause, re-run until green.
    If you cannot get it green, return `SWEEP-FAIL` instead of `DONE`.
    The once-per-run checks (`verify_final_commands`, typically a host boot) are

@@ -10,11 +10,14 @@ runs every `verify_commands` entry), the subtask review artifacts,
 `phase_tools.verify` tool list, output file name (`integrate.md`, or
 `re-integrate.md` on the post-fix re-dispatch).
 
-1. Run the sweep command named in your dispatch — one call; it writes the log,
-   is fail-fast, runs the configured teardown on every path, and prints
-   per-command exit codes. Never re-run entries one by one (each tool round-trip
-   re-sends your whole context). It contains the build: give it the maximum
-   explicit Bash timeout. Skip this step only when your dispatch says the sweep
+1. Run the sweep command named in your dispatch; it writes the log, is
+   fail-fast, runs the configured teardown on every path, and prints per-command
+   exit codes. Never re-run entries one by one (each tool round-trip re-sends
+   your whole context). It can outlast one tool call, so it is `--detach`ed:
+   foreground with the maximum explicit Bash timeout, and while it exits 3 call
+   again with `--wait` — never `run_in_background`, never end your turn with it
+   unfinished (a background task dies with your turn). Skip this step only
+   when your dispatch says the sweep
    is provably redundant (the tree-hash rule in epic.md).
 2. Exercise the interfaces *between* subtask outputs — a subtask passing alone
    is not the question. Evidence is headless: the sweep's results, dumps,

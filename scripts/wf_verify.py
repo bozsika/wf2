@@ -8,7 +8,14 @@ list: `full` (verify_commands, the implement exit gate), `quick`
 (verify_quick_commands: what a comment-only edit still has to pass) or `final`
 (verify_final_commands: the once-per-run checks -- a host boot -- the orchestrator
 runs after review). A green sweep records the working tree's content hash so a
-later edit can be classified against the swept tree (wf_tree.py delta). Entries run through bash when
+later edit can be classified against the swept tree (wf_tree.py delta).
+A sweep can outlast one Bash tool call (the harness moves a foreground call past its
+timeout to the background, and a background task dies with the agent's turn), so
+`--detach` starts the sweep as a detached process that survives the caller and then
+waits up to `--budget` seconds for it; `--wait` waits again on the same run. Both exit 0
+with the verdict once verify<suffix>.json exists, 2 when the process died without a
+verdict (a `pass: false` verdict is written so nothing waits on it again), 3 when the
+budget ran out and the sweep is still alive -- call `--wait` again. Entries run through bash when
 available (the shell they are written for), else the platform shell. Replaces one
 tool round-trip per command -- each of which re-sends the caller's whole context --
 with a single call. Python 3 stdlib only. JSON on stdout."""
@@ -66,6 +73,97 @@ def sweep(run_dir, config_path, log_name=None, stage="full"):
     with open(os.path.join(run_dir, "verify%s.json" % suffix), "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
     return out
+
+
+def _paths(run_dir, stage):
+    suffix = "" if stage == "full" else "-" + stage
+    return (os.path.join(run_dir, "verify%s.json" % suffix),
+            os.path.join(run_dir, "verify%s.pid" % suffix),
+            os.path.join(run_dir, "verify%s.log" % suffix))
+
+
+def _alive(pid):
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates on Windows; query the exit code instead.
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _kill_tree(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        import signal
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def detach(run_dir, config_path, stage="full"):
+    """Start the sweep as a process no tool call or agent turn owns; return its pid.
+    A prior sweep still alive for this run is killed with its tree first: two test
+    swarms on one database and one build output is the failure this exists to avoid."""
+    json_path, pid_path, _ = _paths(run_dir, stage)
+    if os.path.exists(pid_path):
+        with open(pid_path, encoding="utf-8") as f:
+            old = f.read().strip()
+        if old.isdigit() and _alive(int(old)):
+            _kill_tree(int(old))
+    for p in (json_path, pid_path):
+        if os.path.exists(p):
+            os.remove(p)
+    args = [sys.executable, os.path.abspath(__file__), "--run-dir", run_dir,
+            "--config", config_path, "--stage", stage]
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+          "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = 0x8 | 0x200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    pid = subprocess.Popen(args, **kw).pid
+    with open(pid_path, "w", encoding="utf-8") as f:
+        f.write(str(pid))
+    return pid
+
+
+def wait(run_dir, stage="full", budget=570, poll=5):
+    """Return (exit_code, dict): 0 verdict, 2 sweep died, 3 still running."""
+    json_path, pid_path, log_path = _paths(run_dir, stage)
+    if not os.path.exists(pid_path):
+        return 2, {"state": "died", "reason": "no pid file -- was --detach run?"}
+    with open(pid_path, encoding="utf-8") as f:
+        pid = int(f.read().strip())
+    deadline = time.monotonic() + budget
+    while True:
+        if os.path.exists(json_path):
+            with open(json_path, encoding="utf-8") as f:
+                out = json.load(f)
+            out["state"] = "done"
+            return 0, out
+        if not _alive(pid):
+            out = {"pass": False, "stage": stage, "state": "died", "pid": pid,
+                   "reason": "sweep process ended without writing a verdict",
+                   "results": [], "log": log_path.replace("\\", "/"), "tree_hash": None}
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(out, f, indent=2)
+            return 2, out
+        if time.monotonic() >= deadline:
+            return 3, {"state": "running", "pid": pid, "log": log_path.replace("\\", "/")}
+        time.sleep(poll)
 
 
 def selftest():
@@ -136,6 +234,39 @@ def selftest():
         with open(os.path.join(td, "verify.json"), encoding="utf-8") as f:
             assert json.load(f)["pass"] is False, "a stage never overwrites the full verdict"
         assert sweep(td, cfgp, stage="quick")["pass"] is True, "an unset stage list is empty"
+
+        # detach: the sweep outlives the launcher; wait collects the verdict and clears
+        # the stale one first.
+        write_cfg({"verify_commands": ["sleep 2", "echo late"]})
+        detach(td, cfgp)
+        assert not os.path.exists(os.path.join(td, "verify.json")), "detach clears the stale verdict"
+        code, out = wait(td, budget=1, poll=0.2)
+        assert code == 3 and out["state"] == "running", out
+        code, out = wait(td, budget=30, poll=0.2)
+        assert code == 0 and out["pass"] is True and out["state"] == "done", out
+        assert "late" in open(os.path.join(td, "verify.log"), encoding="utf-8").read()
+
+        # a sweep that dies without a verdict gets a red one written for it.
+        dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        os.remove(os.path.join(td, "verify.json"))
+        with open(os.path.join(td, "verify.pid"), "w", encoding="utf-8") as f:
+            f.write(dead)
+        code, out = wait(td, budget=5, poll=0.2)
+        assert code == 2 and out["state"] == "died" and out["pass"] is False, out
+        with open(os.path.join(td, "verify.json"), encoding="utf-8") as f:
+            assert json.load(f)["pass"] is False
+
+        # a second detach on the same run kills the live first sweep instead of
+        # running two side by side.
+        write_cfg({"verify_commands": ["sleep 30"]})
+        first = detach(td, cfgp)
+        write_cfg({"verify_commands": ["echo second"]})
+        second = detach(td, cfgp)
+        time.sleep(1)
+        assert first != second and not _alive(first), "the prior sweep must be dead"
+        code, out = wait(td, budget=30, poll=0.2)
+        assert code == 0 and out["results"][0]["cmd"] == "echo second", out
         os.chdir(cwd)  # before cleanup: Windows cannot remove the cwd
     print("wf_verify selftest OK")
 
@@ -150,7 +281,18 @@ def main(argv=None):
     ap.add_argument("--config", default=".claude/wf/config.json")
     ap.add_argument("--log-name", default=None, help="default verify[-<stage>].log")
     ap.add_argument("--stage", choices=sorted(STAGE_KEY), default="full")
+    ap.add_argument("--detach", action="store_true",
+                    help="start the sweep detached, then wait up to --budget for it")
+    ap.add_argument("--wait", action="store_true", help="wait on a detached sweep")
+    ap.add_argument("--budget", type=int, default=570,
+                    help="seconds a --detach/--wait call may block (under the Bash cap)")
     a = ap.parse_args(argv)
+    if a.detach or a.wait:
+        if a.detach:
+            detach(a.run_dir, a.config, a.stage)
+        code, out = wait(a.run_dir, a.stage, a.budget)
+        print(json.dumps(out, indent=2))
+        sys.exit(code)
     print(json.dumps(sweep(a.run_dir, a.config, a.log_name, a.stage), indent=2))
 
 
