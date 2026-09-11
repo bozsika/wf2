@@ -26,7 +26,7 @@ def wf_version():
 
     def git(*args):
         return subprocess.run(("git",) + args, cwd=root, capture_output=True,
-                              text=True, timeout=15)
+                              text=True, encoding="utf-8", timeout=15)
 
     try:
         head = git("rev-parse", "--short", "HEAD")

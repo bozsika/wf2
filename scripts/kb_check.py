@@ -41,7 +41,7 @@ def tracked_files(repo_root):
     the glob-liveness check is skipped then, never guessed."""
     try:
         out = subprocess.run(["git", "-C", repo_root, "ls-files"],
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True, encoding="utf-8", timeout=30)
     except Exception:
         return None
     if out.returncode != 0:
@@ -84,7 +84,13 @@ def check_doc(fp, kb_root, repo_root=".", today=None, tracked=None):
         elif age < 0:
             problems.append("verified date is in the future: %s" % meta.get("verified"))
     if len(body.strip().splitlines()) > SIZE_CAP_LINES:
-        problems.append("body exceeds %d lines" % SIZE_CAP_LINES)
+        # `size_exempt: <reason>` opts a doc out of the cap. A doc whose body IS a
+        # machine-read contract -- embedded as a test resource and parsed row by row --
+        # has no prose left to tighten: the lines ARE the data, and cutting them changes
+        # what the test asserts. The reason is required so the exemption stays reviewable.
+        reason = meta.get("size_exempt")
+        if not (isinstance(reason, str) and reason.strip()):
+            problems.append("body exceeds %d lines" % SIZE_CAP_LINES)
     folder = norm(os.path.relpath(fp, kb_root)).split("/")[0]
     if folder not in VALID_FOLDERS:
         problems.append("invalid folder: %s" % folder)
@@ -162,12 +168,12 @@ def selftest():
         fresh = "2026-05-01"          # 31 days old
         long_ago = "2025-01-01"       # ~516 days old
 
-        def doc(rel, name, kws, refs, body="Body.\n", verified=fresh):
+        def doc(rel, name, kws, refs, body="Body.\n", verified=fresh, extra=""):
             with open(os.path.join(kb, rel), "w", encoding="utf-8") as f:
                 f.write("---\nname: %s\ndescription: d\ntriggers:\n  keywords: [%s]\n"
-                        "refs: [%s]\nverified: %s\n---\n%s"
+                        "refs: [%s]\nverified: %s\n%s---\n%s"
                         % (name, ", ".join(kws),
-                           ", ".join('"%s"' % r for r in refs), verified, body))
+                           ", ".join('"%s"' % r for r in refs), verified, extra, body))
 
         doc("failure-modes/good.md", "good", ["alpha", "beta"], ["src/x.py#do_thing"])
         doc("failure-modes/stale.md", "stale", ["gamma"], ["src/gone.py"])
@@ -175,6 +181,10 @@ def selftest():
         doc("conventions/dup1.md", "dup1", ["one", "two", "three"], ["src/x.py"])
         doc("conventions/dup2.md", "dup2", ["one", "two", "four"], ["src/x.py"])
         doc("failure-modes/fat.md", "fat", ["epsilon"], ["src/x.py"], body="x\n" * 200)
+        doc("failure-modes/fatok.md", "fatok", ["epsilonok"], ["src/x.py"],
+            body="x\n" * 200, extra="size_exempt: body is a machine-parsed contract\n")
+        doc("failure-modes/fatblank.md", "fatblank", ["epsilonblank"], ["src/x.py"],
+            body="x\n" * 200, extra='size_exempt: "  "\n')
         with open(os.path.join(kb, "README.md"), "w", encoding="utf-8") as f:
             f.write("format doc, not a KB doc\n")
         with open(os.path.join(td, "CLAUDE.md"), "w", encoding="utf-8") as f:
@@ -215,6 +225,9 @@ def selftest():
         assert any("stale ref" in p for p in r["problems"]["failure-modes/stale.md"])
         assert any("invalid folder" in p for p in r["problems"]["misc/lost.md"])
         assert any("exceeds" in p for p in r["problems"]["failure-modes/fat.md"])
+        assert not any("exceeds" in p
+                       for p in r["problems"].get("failure-modes/fatok.md", []))
+        assert any("exceeds" in p for p in r["problems"]["failure-modes/fatblank.md"])
         assert not any(rel.startswith("README") for rel in r["problems"])
         assert r["dedup_candidates"] == [
             {"a": "conventions/dup1.md", "b": "conventions/dup2.md", "overlap": 0.5}]
