@@ -99,13 +99,38 @@ List each test under `## Fixed inline` with one line naming the behaviour its
 assert would catch on revert — that line is the substitute for the independent
 review your own test never gets.
 
+**Small behavioural fixes.** A finding that is *asked-for behaviour* — the spec
+or ticket asks for it, or it is a user-visible defect in the feature this run
+ships (a button still offered where the save is refused, a caption on the wrong
+element, a missing guard on one more entry point of the same rule) — needs no
+user decision, and whose fix is a few lines inside the diff's own seams (no new
+class, no new seam, no schema change) is **never a warning**: a warning is what
+the orchestrator ships without a second look, and the tester sends the ticket
+back for exactly this kind of thing. Where it goes depends on the `Epic
+position:` line of your dispatch:
+- `single`, or `n of N (last)`: fix it yourself, then run the **full** sweep
+  (behaviour is code, never the quick lane). Sweep red on your edit → revert,
+  re-run the sweep to restore a green verdict file, and put the finding in a
+  `FAIL` verdict — asked-for behaviour justifies the implement attempt; a
+  warning would not. List it under `## Fixed inline` like any other edit.
+- `n of N` with a later subtask to come: do not edit — list it under a
+  `## Carry forward` heading (file:line, the behaviour to change, the test that
+  would catch a revert) and return `Carry forward: <n>`. The orchestrator hands
+  the artifact to the next subtask's implement as carried findings, and that
+  implementer must clear them before its own `DONE`; nothing carried ever
+  reaches the epic's end unfixed, because the last subtask's reviewer fixes
+  inline instead.
+A dispatch with no `Epic position:` line is `single`.
+
 A warning is, by definition, something no further attempt should be spent on this
-run — deferrable to the project's knowledge writeback or a later task. If a finding
-must be fixed before this run ships and is not inline-fixable, it belongs in a
-`FAIL` verdict; a `PASS` whose warnings secretly need fixing is a mis-verdict,
-because the orchestrator never dispatches cleanup after a `PASS`. The inline lane
-removes the excuse for the opposite mis-verdict too: a `FAIL` whose every driver
-you could have fixed inline is an implement attempt spent on wording.
+run — deferrable to the project's knowledge writeback or a later task: a style
+preference, an improvement outside what the spec asks, a limitation the spec
+accepts. If a finding must be fixed before this run ships and is neither
+inline-fixable nor carry-forwardable, it belongs in a `FAIL` verdict; a `PASS`
+whose warnings secretly need fixing is a mis-verdict, because the orchestrator
+never dispatches cleanup after a `PASS`. The inline lane removes the excuse for
+the opposite mis-verdict too: a `FAIL` whose every driver you could have fixed
+inline is an implement attempt spent on wording.
 
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
 findings. Tag each finding with the KB doc path(s) it rests on — from your list
@@ -114,7 +139,8 @@ implementer reads these to know which docs matter to the fix.
 
 Return (≤300 tokens): `PASS` (+ `Manual: <n>` when the artifact carries a
 `## Manual` heading, + `Fixed inline: <n>` when it carries a `## Fixed inline`
-section — the orchestrator must know your edits re-swept the tree), or
+section — the orchestrator must know your edits re-swept the tree, + `Carry
+forward: <n>` when it carries a `## Carry forward` heading), or
 `FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,
 not the implementation — that escalates instead of looping. Or

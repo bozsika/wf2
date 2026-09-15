@@ -15,7 +15,12 @@ probe questions (the plan's `PROBES` lines), optional tools (project
 facilities you may use during implementation, e.g. a rendering probe or a
 screenshot tool — their dispatch text is binding, teardown clauses included); on
 attempt > 1 also the prior findings named in your dispatch (the review artifact,
-and/or `verify.log` after a sweep failure).
+and/or `verify.log` after a sweep failure); optionally **carried findings** — a
+prior subtask's review artifact whose `## Carry forward` section lists small
+behavioural fixes that reviewer deferred to you. Carried findings are spec
+lines: clear every one before `DONE`, and record each in `deviations.md` under
+`## Carried` (file:line, what changed). One you cannot clear without a decision
+that is not yours is `BLOCKED`, never silently dropped.
 
 1. Read spec, plan, and the KB list file. Doc bodies are read **lazily** — the
    list line is the trigger, these rules say when it fires:
