@@ -16,6 +16,12 @@ ran, project `plan_topics` (extra required sections).
    itself the thing being planned.
 2. Write `<run-dir>/plan.md` with exactly these sections:
    - **Structure** — directory and file layout: every file to create or modify.
+     Every Modify entry carries the anchor of the seam it changes —
+     `path:line` (or `path:line-line`) of the member, method or region, as
+     you found it in step 1's surgical read — and one clause on what changes
+     there. Implement reads those ranges instead of the files; an unanchored
+     entry costs it a whole-file read per file, which is the largest single
+     item in an implement context.
    - **Contracts** — data contracts and interfaces: names, signatures, types.
    - **Responsibilities** — one line per component.
    - **Execution order** — dependency-ordered steps.

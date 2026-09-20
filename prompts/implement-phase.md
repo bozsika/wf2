@@ -20,7 +20,65 @@ prior subtask's review artifact whose `## Carry forward` section lists small
 behavioural fixes that reviewer deferred to you. Carried findings are spec
 lines: clear every one before `DONE`, and record each in `deviations.md` under
 `## Carried` (file:line, what changed). One you cannot clear without a decision
-that is not yours is `BLOCKED`, never silently dropped.
+that is not yours is `BLOCKED`, never silently dropped. A **segment** number
+and, from segment 2 on, a `Continuation:` handoff file — see **Context budget**.
+
+## Context budget
+
+Every tool-call message re-reads your whole context, so cost is messages ×
+context. Measured over hundreds of implement runs: the runs that cross 300k
+are the ones that make 300+ round-trips, most of them *after* the crossing —
+fix-test cycles paid for at peak size — and that fifth of the runs consumed
+nearly two thirds of all implement input tokens. The rules below keep one
+dispatch small; the segment handoff bounds it. Throughout, a "call" is one
+tool-call message: several tool calls batched into one message count once,
+so batching is never penalised.
+
+- **Read by range, never by file.** The plan's Structure entries carry
+  `file:line` anchors: read those regions (`sed -n a,bp`, or `Read` with
+  offset/limit). On attempt > 1 or segment > 1 the tree has moved since the
+  plan was written, so locate by the anchored member's name (grep it) rather
+  than trusting the line number — never fall back to the whole file. A whole
+  file is read only when it is under ~200 lines. A tool
+  result the harness spilled to disk ("Output too large … saved to") is never
+  read back whole — grep or slice the spill file for the lines you need, or
+  re-issue the command narrowed. The `cat a.cs b.cs c.cs` one-liner that
+  produced the spill is exactly the call this rule forbids.
+- **An edit's tool input carries only the changed lines.** `Edit` (old/new
+  strings), or `sed -i` for a one-liner; never a python/heredoc script that
+  embeds a whole file body or long old/new blocks, never `Write` over an
+  existing file. `Write` is for new files, once. This holds even where the
+  harness suggests doing file work through Bash: that preference is about
+  permissions, this rule is about the fifth of the context that agents' own
+  tool inputs were measured to occupy.
+- **KB docs by section, not by cat.** `[PATH-HIT]` failure-mode docs are read
+  in full (step 1). Every other doc you decide to open: grep its headings first
+  and read the section that matches the seam in front of you. Never cat a list
+  of docs into one call.
+- **Delegate a stuck diagnosis.** When a test is still red after one fix round,
+  or the sweep fails in a test this attempt never touched, do not keep iterating
+  here. Dispatch one fresh `wf-phase` subagent (`run_in_background: false`),
+  read-only, ≤60 calls, opening with "No phase file — this prompt is the
+  task" and carrying: the failing test's fully qualified name and the
+  `--filter` that runs it, the assertion output, `git diff --stat` plus the
+  diff of the files it names, and the question "root cause, `file:line`, and
+  the smallest change that fixes it — do not edit, do not build; return ≤300
+  tokens". Apply its answer here. One more dispatch for the same test is
+  allowed; after that the test is a `SWEEP-FAIL` finding for the next attempt,
+  not a third loop.
+- **Segment cap: 100 calls per dispatch.** Count your tool-call messages. At 80,
+  finish the step in progress and start no new plan step; before the 100th,
+  write `<run-dir>/handoff.md` and return `CONTINUE`. `handoff.md` holds, in
+  this order: plan steps delivered (`file:line` of each change); the step in
+  progress and its exact state; what is red and what you know about why; files
+  touched (`git diff --stat`); settled probe answers; the next action. Nothing
+  else — the diff is in the tree, the next segment reads it there. A dispatch
+  with `Continuation:` set reads `handoff.md` first, then only the plan regions
+  the next action needs, and carries on; it never re-orients from scratch and
+  never re-reads a file the handoff already anchors. Segment 3 is the last: it
+  ends `DONE`, `SWEEP-FAIL`, `PLAN-DEFECT` or `BLOCKED`, never `CONTINUE`. A
+  task that cannot land in 300 calls is either mis-planned (`PLAN-DEFECT`) or a
+  debugging spiral the loop gate should see (`SWEEP-FAIL` naming the red test).
 
 1. Read spec, plan, and the KB list file. Doc bodies are read **lazily** — the
    list line is the trigger, these rules say when it fires:
@@ -131,5 +189,7 @@ that is not yours is `BLOCKED`, never silently dropped.
 
 Return (≤300 tokens): `DONE` + files changed + the sweep verdict (+ screenshot
 paths when step 6 ran).
-Or `SWEEP-FAIL: <one line per failing command>` when the sweep cannot go green,
+Or `CONTINUE` + the next action's one-line summary when the segment cap is
+reached (`handoff.md` written, segment < 3),
+or `SWEEP-FAIL: <one line per failing command>` when the sweep cannot go green,
 or `PLAN-DEFECT: <why the plan cannot be implemented>` or `BLOCKED: <question>`.

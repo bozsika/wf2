@@ -53,4 +53,9 @@ Branch on `status`:
   retry. On yes: `MF set-status --status running` and continue the loop at
   implement — attempt numbers keep counting up (history appends; treat the fresh
   `loop_limit` as the new budget).
+- An implement phase entry whose `artifact` is `handoff.md` is a finished
+  *segment*, not a finished attempt: the next dispatch is the same attempt with
+  `Segment: S+1` and `Continuation: $RUN/handoff.md` per `/wf:task` phase 3.
+  A crashed run whose last implement entry is `running` and whose run dir holds
+  `handoff.md` resumes the same way; without `handoff.md` it restarts the attempt.
 - **done**: say so; nothing to resume.
