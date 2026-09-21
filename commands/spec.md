@@ -26,9 +26,27 @@ else `<YYYY-MM-DD>-<short-slug>` from the title:
     ## Success criteria
     - <checkable criterion>
 
-Rules: short. **No how** — a spec is not a plan: no implementation approach, no
-file names unless the user gave them. Do not invent success criteria the user did
-not imply; if they are unclear from the text, ask before writing.
+Rules: short. **No how, no why** — a spec is not a plan and not a diagnosis. It
+states what is wrong (the symptom as the user or tester experiences it) or what is
+being asked for (the behaviour wanted), and nothing else:
+
+- No implementation approach, no file names, no class/method/type names, no
+  library or framework names, no query/transaction/caching talk — unless the user
+  gave them verbatim.
+- No technical cause of a bug, not even labelled "suspected" or "observed". If you
+  read the code to verify a seam exists or to size the task, keep what you learned
+  out of the spec — the research and plan phases find the cause on their own; a
+  cause written into the spec anchors them and turns the spec into a plan.
+- No "the reporter suspects X, Y, Z" lists of internal mechanisms. Reduce a
+  reporter's technical hypotheses to the user-visible outcome they want.
+- Success criteria state observable outcomes (what a test, a query, a screen or a
+  human sees), never the mechanism that produces them.
+
+Litmus test before saving: could a product owner who has never seen the code
+have written every sentence? If not, cut it.
+
+Do not invent success criteria the user did not imply; if they are unclear from
+the text, ask before writing.
 A criterion only a human driving the app can confirm (an interaction flow, a
 save/refuse behaviour as experienced) is written `manual: <criterion>` — nothing
 in the pipeline drives the UI, so an unmarked one just becomes noise a later
