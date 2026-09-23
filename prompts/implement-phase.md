@@ -142,8 +142,11 @@ so batching is never penalised.
    **Batch the fix-test cycle the same way.** A red run usually names several
    defects: fix all of them before rebuilding, never one rebuild per fix. While
    iterating, run the narrowest test filter that covers what you changed
-   (`--filter` on the affected fixture); the full suite belongs to the sweep,
-   not to every iteration. A test run pays build and discovery on every call —
+   (`--filter` on the affected test classes, never a whole namespace); the full
+   suite and namespace-wide runs belong to the sweep, not to every iteration.
+   Prefix every test command with `timeout 590` and give the Bash call a 600000ms
+   timeout: a run past the tool timeout is moved to the background and its output
+   is lost with your turn, so a run that times out is narrowed, never repeated. A test run pays build and discovery on every call —
    typically far longer than the tests themselves — so send its whole output to
    a file once — `<test command> > <run-dir>/last-test.log 2>&1; tail -30 <run-dir>/last-test.log`
    — and grep that file for anything more. Never re-run the same filter to see
