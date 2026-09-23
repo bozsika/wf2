@@ -173,7 +173,7 @@ def harvest_paths(text):
     return sorted({norm(p) for p in HARVEST_RE.findall(text) if os.path.isfile(norm(p))})
 
 
-def index(kb_dir, paths, phase=None, restrict_to=None, with_keywords=False):
+def index(kb_dir, paths, phase=None, restrict_to=None, with_keywords=False, exclude=None):
     """The selection agent's input: one line per doc -- `path :: phases ::
     description`, with `[PATH-HIT]` appended when a path trigger matches one of
     the run's files. No scoring, no cap: the KB is small enough to read whole,
@@ -182,7 +182,8 @@ def index(kb_dir, paths, phase=None, restrict_to=None, with_keywords=False):
     restrict_to switches from a KB walk to the given already-selected files
     (missing ones become `# missing:` comment lines); with_keywords appends the
     trigger keywords as a fourth column -- the per-phase lazy doc lists use
-    them as read-triggers against the symbols and errors in front of the agent."""
+    them as read-triggers against the symbols and errors in front of the agent.
+    exclude drops already-selected docs, so a rerun agent reads only candidates."""
     if restrict_to is not None:
         files, missing = [], []
         for p in restrict_to:
@@ -191,9 +192,10 @@ def index(kb_dir, paths, phase=None, restrict_to=None, with_keywords=False):
         files, missing = [], []
         for root, _dirs, names in os.walk(kb_dir):
             files += [norm(os.path.join(root, n)) for n in sorted(names)]
+    skip = {norm(p) for p in exclude or []}
     lines = []
     for fp in files:
-        if not fp.endswith(".md"):
+        if not fp.endswith(".md") or fp in skip:
             continue
         with open(fp, encoding="utf-8", errors="replace") as f:
             meta, _ = parse_frontmatter(f.read())
@@ -415,6 +417,11 @@ def selftest():
         assert "auth.md ::" in lines[0]
         assert lines[-1].startswith("# missing: ") and "gone.md" in lines[-1]
 
+        # index exclude: already-selected docs never reach a rerun's listing.
+        lines = index(td, [], exclude=[os.path.join(td, "failure-modes", "auth.md")])
+        assert not any("auth.md" in l for l in lines)
+        assert any("reviewonly.md" in l for l in lines)
+
         # index --with-keywords: fourth column, [PATH-HIT] stays the last token.
         lines = index(td, ["src/auth/session.ts"], with_keywords=True)
         auth_line = next(l for l in lines if "auth.md" in l)
@@ -460,6 +467,9 @@ def main(argv=None):
                          "scoring, no cap. Composes with --phase (filter by the "
                          "phases: key), --restrict-to (index the given selected "
                          "docs instead of walking the KB), and --with-keywords")
+    ap.add_argument("--exclude", nargs="*", default=[],
+                    help="with --index: leave these doc paths out (a rerun's "
+                         "already-selected list)")
     ap.add_argument("--with-keywords", action="store_true",
                     help="with --index: append the trigger keywords as a fourth "
                          ":: column (read-triggers for the per-phase doc lists)")
@@ -487,7 +497,7 @@ def main(argv=None):
             return
         paths = [norm(p) for p in args.paths] + harvest_paths(text)
         for line in index(args.kb_dir, paths, args.phase, args.restrict_to,
-                          args.with_keywords):
+                          args.with_keywords, args.exclude):
             print(line)
         if paths:
             print("# run files: " + " ".join(sorted(set(paths))))

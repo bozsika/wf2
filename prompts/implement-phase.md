@@ -26,10 +26,10 @@ and, from segment 2 on, a `Continuation:` handoff file — see **Context budget*
 ## Context budget
 
 Every tool-call message re-reads your whole context, so cost is messages ×
-context. Measured over hundreds of implement runs: the runs that cross 300k
-are the ones that make 300+ round-trips, most of them *after* the crossing —
-fix-test cycles paid for at peak size — and that fifth of the runs consumed
-nearly two thirds of all implement input tokens. The rules below keep one
+context. Measured over hundreds of implement runs: the runs with the largest
+contexts are the ones with the most round-trips, most of them made *after*
+the context peaked — fix-test cycles paid for at peak size — and that fifth
+of the runs consumed nearly two thirds of all implement input tokens. The rules below keep one
 dispatch small; the segment handoff bounds it. Throughout, a "call" is one
 tool-call message: several tool calls batched into one message count once,
 so batching is never penalised.
@@ -143,7 +143,11 @@ so batching is never penalised.
    defects: fix all of them before rebuilding, never one rebuild per fix. While
    iterating, run the narrowest test filter that covers what you changed
    (`--filter` on the affected fixture); the full suite belongs to the sweep,
-   not to every iteration.
+   not to every iteration. A test run pays build and discovery on every call —
+   typically far longer than the tests themselves — so send its whole output to
+   a file once — `<test command> > <run-dir>/last-test.log 2>&1; tail -30 <run-dir>/last-test.log`
+   — and grep that file for anything more. Never re-run the same filter to see
+   a different slice of its output.
 5. **Sweep — your exit gate.** Run the sweep command named in your dispatch once
    the tests pass. It runs the project's full `verify_commands` (build, full test
    suite), is fail-fast, runs the configured teardown on every path, and writes

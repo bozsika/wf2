@@ -70,7 +70,11 @@ def scan_transcript(path):
                "api_calls": 0, "output": 0, "cache_write": 0, "cache_read": 0,
                "peak_ctx": 0, "active_s": 0}
         prev = _ts(head)
-        for line in f:
+        # The harness writes one row per streamed content block, each repeating the
+        # request's usage (output grows to its final value on the last row): count a
+        # request once, from its last row.
+        reqs = {}
+        for n, line in enumerate(f):
             try:
                 row = json.loads(line)
             except (json.JSONDecodeError, ValueError):
@@ -83,16 +87,21 @@ def scan_transcript(path):
                 if prev is not None:
                     rec["active_s"] += max(0, min((t - prev).total_seconds(), IDLE_CAP_S))
                 prev = t
-            u = (row.get("message") or {}).get("usage") if row.get("type") == "assistant" else None
-            if not u:
-                continue
-            rec["api_calls"] += 1
-            rec["output"] += u.get("output_tokens", 0)
-            rec["cache_write"] += u.get("cache_creation_input_tokens", 0)
-            rec["cache_read"] += u.get("cache_read_input_tokens", 0)
-            rec["peak_ctx"] = max(rec["peak_ctx"], sum(
-                u.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens",
-                                      "cache_read_input_tokens", "output_tokens")))
+            msg = row.get("message") or {}
+            u = msg.get("usage") if row.get("type") == "assistant" else None
+            if u:
+                reqs[row.get("requestId") or msg.get("id") or n] = u
+    ctx_keys = ("input_tokens", "cache_creation_input_tokens",
+                "cache_read_input_tokens", "output_tokens")
+    for u in reqs.values():
+        rec["api_calls"] += 1
+        rec["output"] += u.get("output_tokens", 0)
+        rec["cache_write"] += u.get("cache_creation_input_tokens", 0)
+        rec["cache_read"] += u.get("cache_read_input_tokens", 0)
+        # A server-tool (advisor) request sums its iterations; the context is the
+        # largest single one.
+        rec["peak_ctx"] = max([rec["peak_ctx"]] + [
+            sum(it.get(k, 0) for k in ctx_keys) for it in (u.get("iterations") or [u])])
     rec["active_s"] = round(rec["active_s"])
     meta = path[:-len(".jsonl")] + ".meta.json"
     if os.path.exists(meta):
@@ -161,6 +170,22 @@ def selftest():
             f.writelines(json.dumps(l) + "\n" for l in lines)
         with open(os.path.join(sub, "agent-a1.meta.json"), "w", encoding="utf-8") as f:
             json.dump({"agentType": "wf-phase"}, f)
+        # streamed content blocks of one request repeat its usage: counted once,
+        # output from the last block; an advisor request's peak is its largest iteration
+        with open(os.path.join(sub, "agent-a4.jsonl"), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(l) + "\n" for l in [
+                {"type": "user", "message": {"role": "user", "content":
+                    "Read and follow `x/prompts/review-phase.md`. Run dir: "
+                    "`.claude/wf/runs/HER-2`."}},
+                {"type": "assistant", "requestId": "r1", "message": {"usage": dict(
+                    usage, output_tokens=1)}},
+                {"type": "assistant", "requestId": "r1", "message": {"usage": dict(
+                    usage, output_tokens=20)}},
+                {"type": "assistant", "requestId": "r2", "message": {"usage": dict(
+                    usage, cache_read_input_tokens=2000, iterations=[usage, usage])}}])
+        rv = report([os.path.join(td, "proj")], match=["HER-2"])["phase_dispatches"][0]
+        assert rv["api_calls"] == 2 and rv["output"] == 40, rv
+        assert rv["cache_read"] == 3000 and rv["peak_ctx"] == 1125, rv
         # non-wf transcript is ignored
         with open(os.path.join(sub, "agent-a2.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"type": "user", "message": {"content": "explore stuff"}}) + "\n")
@@ -175,7 +200,7 @@ def selftest():
                     ".claude/wf/runs/HER-1."}},
                 {"type": "assistant", "message": {"usage": usage}}])
 
-        r = report([os.path.join(td, "proj")], match=[])
+        r = report([os.path.join(td, "proj")], match=["HER-1"])
         assert len(r["phase_dispatches"]) == 2, r
         rows_by_phase = {x["phase"]: x for x in r["phase_dispatches"]}
         row = rows_by_phase["implement"]

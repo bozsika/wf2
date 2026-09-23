@@ -62,9 +62,10 @@ The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end -
 **Retrieval rerun** (subagent, as phase 0 with `--attempt 2`): the plan is the richer
 task text, and its file list fires path triggers the spec's own named files may have
 missed. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/plan.md`, the index
-script invocation carrying `--paths <plan file list>` and **no `--phase`** — this rerun
-is where the implementation-time failure modes phase 0 never saw become selectable.
-Already selected: <the current selected list>. Append the returned docs
+script invocation carrying `--paths <plan file list>`, `--exclude <the current selected
+list>` (the agent picks only additions, so it never reads the selected docs' lines) and
+**no `--phase`** — this rerun is where the implementation-time failure modes phase 0
+never saw become selectable. Already selected: <the current selected list>. Append the returned docs
 (`MF set-kb --append --docs <new paths>`) and drop any `Drop:` paths
 (`MF set-kb --remove --docs <paths>`). The manifest records the **full selected** list.
 
@@ -136,7 +137,8 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
     changed files beat the plan's forecast, and findings text matches docs the spec never
     did. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/review-<A>.md`, the
     index script invocation carrying `--paths <the `changed` list from `python
-    "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>` and **no `--phase`** — the
+    "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>`, `--exclude <the current selected list>`
+    and **no `--phase`** — the
     implement-time failure modes this rerun exists to find are hidden from the
     plan-scoped view — and Already selected: <the current selected list>. Append the returned docs (`MF set-kb --append`); drop any `Drop:`
     paths (`MF set-kb --remove`). The selected set changed: **regenerate
@@ -173,7 +175,7 @@ already exists, deletes the regenerable rest (probe output, screenshots, host lo
 refuses any run not `done` — `skipped` and `waiting_user` runs stay in `.claude/wf/runs/`
 where `/wf:resume <run-id>` can still find them.
 
-**Commit** (config `auto_commit` true only): `git add -- <the `archived` path printed above; or "$RUN" when archive did not run>`, then commit the staged set once, subject derived from the spec title and prefixed with the spec's `**Ticket:**` ids when that line exists — one bracket per id, no separator: `[HER-272] <subject>`, `[HER-262][HER-263] <subject>`. Ticket ids live in the commit subject only, never in code comments. When the staged set mixes product code with workflow-tooling files (test harness, drive specs, scripts under a tools/ dir), split it: one ticket-prefixed product commit, one separate tooling commit with its own subject (`git commit -- <product paths>` first, then commit the rest) — a harness fix buried in a feature commit is unfindable from either history. Beyond that, follow the project's commit conventions. With `auto_commit` false (default), everything stays uncommitted for the user.
+**Commit** (config `auto_commit` true only): `git add -- <the `archived` path printed above; or "$RUN" when archive did not run>`, then commit the staged set once — every commit this workflow makes runs as `WF_AUTO_COMMIT=1 git commit …`, which tells project hooks that the content was already reviewed and swept, so a hook that rewrites files skips itself instead of committing a tree nothing verified — subject derived from the spec title and prefixed with the spec's `**Ticket:**` ids when that line exists — one bracket per id, no separator: `[HER-272] <subject>`, `[HER-262][HER-263] <subject>`. Ticket ids live in the commit subject only, never in code comments. When the staged set mixes product code with workflow-tooling files (test harness, drive specs, scripts under a tools/ dir), split it: one ticket-prefixed product commit, one separate tooling commit with its own subject (`git commit -- <product paths>` first, then commit the rest) — a harness fix buried in a feature commit is unfindable from either history. Beyond that, follow the project's commit conventions. With `auto_commit` false (default), everything stays uncommitted for the user.
 
 ## Report
 
