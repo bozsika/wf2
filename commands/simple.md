@@ -21,8 +21,9 @@ KB docs inline is fine here. `SCRIPTS`/`MF` shorthand as in `/wf:task`.
    several files with ordering constraints, a contract to design, an approach you
    are unsure of — stop pressing on plan-less: `MF phase-end --phase do --status
    fail`, `MF set-status --status skipped`, revert nothing, and tell the user to
-   re-run the same spec as `/wf:task`. A mis-sized fast lane fails over, not
-   silently onward.
+   re-run the same spec as `/wf:task` — its setup takes over this run dir, keeping the
+   phase history and the tree baseline, so the edits made here ship with the task run.
+   A mis-sized fast lane fails over, not silently onward.
 4. **Verify**: with `--user-verify`: `MF set-status --status waiting_user --kind verification --question "<what to check>"`, tell the user to answer via `/wf:resume <run-id>`, **stop**.
    Otherwise `MF phase-start --phase verify`, then one call — never per-entry round-trips:
    `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --detach` (writes `verify.log`, fail-fast, runs

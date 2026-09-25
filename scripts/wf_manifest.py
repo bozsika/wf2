@@ -59,22 +59,35 @@ def save(run_dir, m):
 
 
 def create_manifest(run_dir, id_, workflow, spec, loop_limit, user_verify):
+    """Returns True when it took over an outgrown simple run (see below)."""
     path = os.path.join(run_dir, MANIFEST)
+    old = None
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             old = json.load(f)
+        # An outgrown simple run (`skipped`, left for /wf:task) is taken over:
+        # its phase history stays for metrics, and its tree baseline stays --
+        # the simple lane reverted nothing, so re-snapshotting now would mark
+        # its edits pre-dirty and the stage step would drop them.
+        outgrown = (old.get("workflow") == "simple" and old.get("status") == "skipped"
+                    and workflow == "task")
         # A phase-less `running` manifest is an aborted setup: /wf:resume cannot
-        # advance it either, so reclaim it. Anything with history refuses.
-        if old.get("phases") or old.get("status") != "running":
+        # advance it either, so reclaim it. Anything else with history refuses.
+        if not outgrown and (old.get("phases") or old.get("status") != "running"):
             raise SystemExit("run exists: %s -- use /wf:resume or a new slug" % run_dir)
+        if not outgrown:
+            old = None
     os.makedirs(run_dir, exist_ok=True)
     save(run_dir, {
         "id": id_, "workflow": workflow, "status": "running", "spec": norm(spec),
         "loop_limit": loop_limit, "flags": {"user_verify": user_verify},
         "wf": wf_version(),
-        "kb": {"docs": [], "coverage": None, "bytes": 0},
-        "phases": [], "waiting": None, "escalations": [], "verification_source": None,
+        "kb": old["kb"] if old else {"docs": [], "coverage": None, "bytes": 0},
+        "phases": old["phases"] if old else [], "waiting": None, "escalations": [],
+        "verification_source": None,
+        **({"outgrown_from": "simple"} if old else {}),
     })
+    return old is not None
 
 
 def cmd_create(a):
@@ -116,8 +129,8 @@ def cmd_setup(a):
     slug = (os.path.basename(os.path.normpath(a.run_dir)) if a.run_dir
             else slug_from_spec(text))
     run_dir = a.run_dir or os.path.join(a.runs_dir, slug)
-    create_manifest(run_dir, a.id or slug, a.workflow, "spec.md",
-                    a.loop_limit, a.user_verify)
+    took_over = create_manifest(run_dir, a.id or slug, a.workflow, "spec.md",
+                                a.loop_limit, a.user_verify)
     dst = os.path.join(run_dir, "spec.md")
     # Epic subtasks pass a spec decompose already wrote at the destination.
     if a.spec and os.path.abspath(a.spec) != os.path.abspath(dst):
@@ -125,8 +138,9 @@ def cmd_setup(a):
     elif a.spec_text:
         with open(dst, "w", encoding="utf-8") as f:
             f.write(text)
-    from wf_tree import write_baseline
-    write_baseline(run_dir)
+    if not took_over:
+        from wf_tree import write_baseline
+        write_baseline(run_dir)
     print(json.dumps({"run_dir": norm(run_dir), "id": a.id or slug}))
 
 
@@ -254,7 +268,8 @@ def cmd_init_subtasks(a):
     with open(a.graph, encoding="utf-8") as f:
         graph = json.load(f)
     m["subtasks"] = [{"n": s["n"], "spec": norm(s["spec"]), "deps": s.get("deps", []),
-                      "status": "pending"} for s in graph["subtasks"]]
+                      "tier": s.get("tier", "task"), "status": "pending"}
+                     for s in graph["subtasks"]]
     save(a.run_dir, m)
 
 
@@ -276,7 +291,8 @@ def cmd_next_ready(a):
     done = {s["n"] for s in subs if s["status"] == "done"}
     ready = sorted(s["n"] for s in subs
                    if s["status"] == "pending" and all(d in done for d in s["deps"]))
-    print(json.dumps({"next": ready[0] if ready else None, "ready": ready,
+    tier = next((s.get("tier", "task") for s in subs if ready and s["n"] == ready[0]), None)
+    print(json.dumps({"next": ready[0] if ready else None, "tier": tier, "ready": ready,
                       "pending": sorted(s["n"] for s in subs if s["status"] == "pending")}))
 
 
@@ -386,7 +402,7 @@ def selftest():
         with open(graph2, "w", encoding="utf-8") as f:
             json.dump({"subtasks": [
                 {"n": 1, "spec": "subtasks/1/spec.md", "deps": []},
-                {"n": 2, "spec": "subtasks/2/spec.md", "deps": [1]},
+                {"n": 2, "spec": "subtasks/2/spec.md", "deps": [1], "tier": "simple"},
                 {"n": 3, "spec": "subtasks/3/spec.md", "deps": [2]},
                 {"n": 4, "spec": "subtasks/4/spec.md", "deps": []},
                 {"n": 5, "spec": "subtasks/5/spec.md", "deps": [3]}]}, f)
@@ -396,7 +412,7 @@ def selftest():
         with contextlib.redirect_stdout(buf):
             main(["next-ready", "--run-dir", run])
         nr = json.loads(buf.getvalue())
-        assert nr["next"] == 2 and nr["ready"] == [2, 4], nr
+        assert nr["next"] == 2 and nr["ready"] == [2, 4] and nr["tier"] == "simple", nr
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             main(["skip-cascade", "--run-dir", run, "--n", "2"])
@@ -406,7 +422,8 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             main(["next-ready", "--run-dir", run])
-        assert json.loads(buf.getvalue())["next"] == 4
+        nr = json.loads(buf.getvalue())
+        assert nr["next"] == 4 and nr["tier"] == "task", "tier defaults to task"
         try:
             main(["skip-cascade", "--run-dir", run, "--n", "99"])
             assert False, "skip-cascade must refuse an unknown n"
@@ -566,6 +583,29 @@ def selftest():
                 assert False
             except SystemExit as e:
                 assert "exactly one" in str(e)
+
+            # An outgrown simple run is taken over by /wf:task: history and the
+            # original tree baseline survive, the workflow flips.
+            spec2 = os.path.join(td, "spec2.md")
+            with open(spec2, "w", encoding="utf-8") as f:
+                f.write("# T2\n\n**Ticket:** HER-501\n")
+            rd2 = os.path.join(td, "runs", "HER-501")
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["setup", "--workflow", "simple", "--spec", spec2,
+                      "--runs-dir", os.path.join(td, "runs")])
+            main(["phase-start", "--run-dir", rd2, "--phase", "do", "--attempt", "1"])
+            main(["phase-end", "--run-dir", rd2, "--phase", "do", "--attempt", "1",
+                  "--status", "fail"])
+            main(["set-status", "--run-dir", rd2, "--status", "skipped"])
+            with open(os.path.join(rd2, "pre-run-tree.txt"), "w", encoding="utf-8") as f:
+                f.write("MARKER\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["setup", "--workflow", "task", "--spec", spec2,
+                      "--runs-dir", os.path.join(td, "runs")])
+            m2 = load(rd2)
+            assert m2["workflow"] == "task" and m2["status"] == "running"
+            assert m2["outgrown_from"] == "simple" and m2["phases"][0]["phase"] == "do"
+            assert open(os.path.join(rd2, "pre-run-tree.txt"), encoding="utf-8").read() == "MARKER\n"
 
             # archive: record files move (nested included), the rest is deleted,
             # a second archive of the same slug suffixes, non-done refuses.

@@ -27,7 +27,14 @@ Inputs: epic spec path, epic run dir, KB doc paths.
    dep-ordered before its consumers. A criterion that has to build its own
    fixtures is a subtask that migrated downstream — it gets re-planned at every
    stop along the way.
-6. Write `<run-dir>/graph.json`:
-   {"subtasks": [{"n": 1, "title": "…", "spec": "subtasks/1/spec.md", "deps": []}]}
+6. Tier each subtask. `simple` runs without a plan or review, ~30 min against ~100 for
+   `task`; pick it when the subtask has nothing to design: it copies or widens a shape
+   the code (or an earlier subtask, named in its spec) already has, or adds a navigation
+   group, captions or a model setting. `task` when it introduces a mechanism or
+   contract, reverses a recorded decision, its change order across files matters, or
+   it builds a fixture scene other subtasks' criteria stand on. A thin
+   subtask is still better folded into a neighbour than tiered simple (rule 4).
+7. Write `<run-dir>/graph.json`:
+   {"subtasks": [{"n": 1, "title": "…", "spec": "subtasks/1/spec.md", "deps": [], "tier": "task"}]}
 
-Return (≤300 tokens): subtask count + one line per subtask: n, title, deps.
+Return (≤300 tokens): subtask count + one line per subtask: n, title, deps, tier.

@@ -33,6 +33,9 @@ Branch on `status`:
   at the **loop gate**, not at writeback — the gate's residue is what a crash there
   loses: the `--user-verify` stop (a run must not ship without the user's verdict)
   and the `set-verification` tree-hash stamp when `verification` is still unset.
+  A `workflow: task` manifest carrying `outgrown_from: simple` whose last record is
+  still a simple-lane phase (`do`, `verify`) crashed right after the takeover: resume
+  it at phase 0 of `/wf:task`.
   Epic: also read `subtasks`; resume the in-flight subtask
   the same way, then continue dispatching via `MF next-ready` exactly as `/wf:epic`
   §2 describes — never hand-pick a pending subtask; readiness is the script's call.
