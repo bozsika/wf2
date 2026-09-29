@@ -145,7 +145,7 @@ def detach(run_dir, config_path, stage="full"):
     return pid
 
 
-def wait(run_dir, stage="full", budget=540, poll=5):
+def wait(run_dir, stage="full", budget=240, poll=5):
     """Return (exit_code, dict): 0 verdict, 2 sweep died, 3 still running."""
     json_path, pid_path, log_path = _paths(run_dir, stage)
     if not os.path.exists(pid_path):
@@ -289,8 +289,9 @@ def main(argv=None):
     ap.add_argument("--detach", action="store_true",
                     help="start the sweep detached, then wait up to --budget for it")
     ap.add_argument("--wait", action="store_true", help="wait on a detached sweep")
-    ap.add_argument("--budget", type=int, default=540,
-                    help="seconds a --detach/--wait call may block (under the Bash cap)")
+    ap.add_argument("--budget", type=int, default=240,
+                    help="seconds a --detach/--wait call may block (under the 5m "
+                         "prompt-cache TTL, so a polling agent's cache stays warm)")
     a = ap.parse_args(argv)
     if a.detach or a.wait:
         if a.detach:
