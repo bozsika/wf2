@@ -30,6 +30,17 @@ def status_text():
     return git("status", "--porcelain", "-uall")
 
 
+def unquote(p):
+    """Undo porcelain v1 C-style quoting. quotePath=false only stops the octal
+    escaping of non-ASCII bytes; a path holding a space, `"` or `\\` is still
+    wrapped in double quotes and backslash-escaped, and the quoted form is no
+    pathspec `git add` can match."""
+    if len(p) < 2 or not (p.startswith('"') and p.endswith('"')):
+        return p
+    return (p[1:-1].encode("utf-8").decode("unicode_escape")
+            .encode("latin-1").decode("utf-8"))
+
+
 def paths_of(lines, both_sides=False):
     """Paths from porcelain v1 lines; rename lines carry `old -> new`."""
     out = []
@@ -39,9 +50,9 @@ def paths_of(lines, both_sides=False):
         p = line[3:]
         if " -> " in p:
             old, new = p.split(" -> ", 1)
-            out.extend([old, new] if both_sides else [new])
+            out.extend([unquote(old), unquote(new)] if both_sides else [unquote(new)])
         else:
-            out.append(p)
+            out.append(unquote(p))
     return out
 
 
@@ -53,6 +64,12 @@ def write_baseline(run_dir):
 
 
 def compute_changed(run_dir):
+    prefix = git("rev-parse", "--show-prefix").strip()
+    if prefix:
+        # Porcelain paths are root-relative while `git add` pathspecs and the
+        # run-dir exclusion below are cwd-relative: from a subdirectory every
+        # path would miss.
+        raise SystemExit("run from the repo root, not from %s" % prefix)
     bp = os.path.join(run_dir, BASELINE)
     if not os.path.exists(bp):
         # Without the baseline the base set is empty and every dirty path in the
@@ -148,13 +165,36 @@ def cmd_delta(a):
     print(json.dumps(classify_delta(a.since), indent=2))
 
 
+def split_unmatched(paths):
+    """Split paths into those `git add -A` can match -- on disk, or with an
+    index entry at or under the path, which is how it stages a worktree
+    deletion -- and those it would reject with 'pathspec did not match any
+    files'. A `git rm`'d file is in the second set: its deletion is already in
+    the index, so there is nothing left to add."""
+    if not paths:
+        return [], []
+    indexed = [i for i in git("ls-files", "-z", "--", *paths).split("\0") if i]
+    keep, unmatched = [], []
+    for p in paths:
+        q = p.rstrip("/")
+        if os.path.lexists(p) or any(i == q or i.startswith(q + "/") for i in indexed):
+            keep.append(p)
+        else:
+            unmatched.append(p)
+    return keep, unmatched
+
+
 def cmd_stage(a):
     d = compute_changed(a.run_dir)
-    to_add = d["changed"] + list(a.extra)
+    to_add, unmatched = split_unmatched(d["changed"] + list(a.extra))
+    for p in unmatched:
+        print("wf_tree stage: skip %s -- neither on disk nor in the index "
+              "(already-staged deletion, or no such path)" % p, file=sys.stderr)
     if to_add:
         git("add", "-A", "--", *to_add)
     print(json.dumps({"staged": d["changed"], "extras": a.extra,
-                      "pre_dirty_skipped": d["pre_dirty"]}, indent=2))
+                      "pre_dirty_skipped": d["pre_dirty"],
+                      "unmatched_skipped": unmatched}, indent=2))
 
 
 def selftest():
@@ -255,6 +295,49 @@ def selftest():
             write_baseline(run3)
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["stage", "--run-dir", run3])
+
+            # stage with deletions: a `git rm`'d file is in neither worktree nor
+            # index, so `git add -- <it>` would die on its pathspec; a plain
+            # worktree deletion must still be staged; an added-then-deleted file
+            # leaves the index; a path status quotes (space) is unquoted; an
+            # --extra that does not exist is skipped, not fatal.
+            subprocess.run(["git", "reset", "-q"], check=True)
+            run4 = os.path.join(td, "run4")
+            write_baseline(run4)
+            subprocess.run(["git", "rm", "-q", "predirty.txt"], check=True)
+            os.remove(os.path.join("newdir", "under.txt"))
+            # Distinct contents: status would otherwise pair the staged
+            # deletion with a same-content add as a rename and list only the
+            # new side.
+            with open("gone.txt", "w") as f:
+                f.write("gone\n")
+            subprocess.run(["git", "add", "gone.txt"], check=True)
+            os.remove("gone.txt")
+            with open("a b.txt", "w") as f:
+                f.write("space\n")
+            buf, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                main(["stage", "--run-dir", run4, "--extra", "no-such-extra.md"])
+            z = git("diff", "--cached", "--no-renames", "--name-status", "-z").split("\0")
+            idx = set(zip(z[0::2], z[1::2]))
+            assert {("D", "predirty.txt"), ("D", "newdir/under.txt"),
+                    ("A", "a b.txt")} <= idx, idx
+            assert not any(p == "gone.txt" for _, p in idx), idx
+            out = json.loads(buf.getvalue())
+            assert out["unmatched_skipped"] == ["predirty.txt", "no-such-extra.md"], out
+            assert "no-such-extra.md" in err.getvalue(), "skips are logged"
+
+            # From a subdirectory the root-relative porcelain paths miss every
+            # pathspec; refuse instead of skipping them all as unmatched.
+            os.makedirs("sub")
+            os.chdir("sub")
+            try:
+                compute_changed(run4)
+                assert False, "a subdirectory cwd must refuse"
+            except SystemExit as e:
+                assert "repo root" in str(e), e
+            finally:
+                os.chdir(td)
 
             # a run dir without a baseline (e.g. already archived) must refuse,
             # not stage every dirty path in the repo.
