@@ -17,7 +17,7 @@ overwrite.
         "on_end": [],
         "kb_dir": ".claude/kb",
         "plan_topics": [],
-        "phase_tools": { "research": [], "implement": [], "review": [], "verify": [] },
+        "phase_tools": { "research": [], "plan": [], "implement": [], "review": [], "verify": [] },
         "phase_agents": {
           "research": "wf-phase",
           "decompose": "wf-deep",
@@ -40,7 +40,9 @@ overwrite.
   `kb_dir` points commands at the KB tree; change it to reuse an existing
   project knowledge base instead of `.claude/kb` (folder names must still be
   ones `kb_check.py`'s `VALID_FOLDERS` recognizes). `phase_tools.review` may
-  name a project review checklist doc the review phase must apply.
+  name a project review checklist doc the review phase must apply;
+  `phase_tools.plan` names project facilities for locating code (a symbol or
+  caption locator, a language server) the plan phase uses before grep.
   `on_end` (default `[]`, nothing runs) is a list of prose instructions one
   subagent carries out once a run is written back, against the finished run's
   artifacts — writing the outcome back to whatever tracker `spec_source` names,
