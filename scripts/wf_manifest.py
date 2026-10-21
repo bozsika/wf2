@@ -200,6 +200,20 @@ def cmd_phase_end(a):
     save(a.run_dir, m)
 
 
+def cmd_set_tokens(a):
+    """Backfill a phase's token figure after `phase-end`: the usage figure can arrive
+    after the subagent's report, and the run must not wait on it. Targets the oldest
+    ended record of that phase+attempt still missing one, so the segments of one
+    attempt each get their own figure in dispatch order."""
+    m = load(a.run_dir)
+    recs = [p for p in m["phases"] if p["phase"] == a.phase and p["attempt"] == a.attempt
+            and p.get("ended") and p.get("agent_tokens") is None]
+    if not recs:
+        raise SystemExit("no ended %s attempt %d record without tokens" % (a.phase, a.attempt))
+    recs[0]["agent_tokens"] = a.agent_tokens
+    save(a.run_dir, m)
+
+
 def _disk_bytes(docs):
     total = 0
     for d in docs:
@@ -342,6 +356,24 @@ def selftest():
         assert m["phases"][0]["status"] == "pass" and m["phases"][0]["agent_tokens"] == 41200
         assert m["phases"][0]["started"] and m["phases"][0]["ended"]
         assert "wf" not in m["phases"][0], "a phase matching the run's version adds no noise"
+
+        # Late usage figure: two segments of one attempt end tokenless, a third is running;
+        # backfills land on the ended segments in dispatch order, never on the running one.
+        lt = os.path.join(td, "late")
+        main(["create", "--run-dir", lt, "--id", "late", "--workflow", "task", "--spec", "s.md"])
+        for _ in range(2):
+            main(["phase-start", "--run-dir", lt, "--phase", "implement", "--attempt", "1"])
+            main(["phase-end", "--run-dir", lt, "--phase", "implement", "--attempt", "1",
+                  "--status", "pass"])
+        main(["phase-start", "--run-dir", lt, "--phase", "implement", "--attempt", "1"])
+        main(["set-tokens", "--run-dir", lt, "--phase", "implement", "--agent-tokens", "11"])
+        main(["set-tokens", "--run-dir", lt, "--phase", "implement", "--agent-tokens", "22"])
+        assert [p["agent_tokens"] for p in load(lt)["phases"]] == [11, 22, None]
+        try:
+            main(["set-tokens", "--run-dir", lt, "--phase", "implement", "--agent-tokens", "33"])
+            raise AssertionError("a running record must not take a backfill")
+        except SystemExit:
+            pass
 
         # A plugin edited mid-run: the phase that ran the changed prompts is the one stamped.
         global wf_version
@@ -672,6 +704,9 @@ def main(argv=None):
         ("--phase", {"required": True}), ("--attempt", {"type": int, "default": 1}),
         ("--status", {"required": True, "choices": ["pass", "fail"]}),
         ("--agent-tokens", {"type": int}), ("--artifact", {}))
+    add("set-tokens", cmd_set_tokens,
+        ("--phase", {"required": True}), ("--attempt", {"type": int, "default": 1}),
+        ("--agent-tokens", {"type": int, "required": True}))
     add("set-kb", cmd_set_kb,
         ("--docs", {"nargs": "*", "default": []}),
         ("--coverage", {"choices": ["none", "matched"]}),
