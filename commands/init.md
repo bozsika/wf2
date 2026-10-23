@@ -65,6 +65,10 @@ overwrite.
   them per attempt. `verify_teardown` entries run after every sweep and stage,
   pass or fail, exit codes ignored — put host/process cleanup here so teardown
   is a script guarantee rather than agent discipline.
+  `wave_mode_skip` (optional, default absent) lists stage entries, matched as exact
+  strings, that every stage drops when the session runs with env `WF_WAVE_MODE=1` —
+  for multi-worker batches whose wave-end gate runs them once instead; the verdict
+  lists them under `wave_mode_skipped`. Unset env, any other value: nothing changes.
   `auto_commit` true makes runs commit their own changes (per subtask on
   epics); false leaves everything for the user to review and commit.
   `no_stops` true makes escalations (except security findings) self-decided

@@ -9,6 +9,9 @@ list: `full` (verify_commands, the implement exit gate), `quick`
 (verify_final_commands: the once-per-run checks -- a host boot -- the orchestrator
 runs after review). A green sweep records the working tree's content hash so a
 later edit can be classified against the swept tree (wf_tree.py delta).
+With env WF_WAVE_MODE=1, every stage drops the entries listed in config `wave_mode_skip`
+(a batch's wave-end gate runs them instead) and names them in the verdict's
+`wave_mode_skipped`; any other value, or no key, runs every entry.
 A sweep can outlast one Bash tool call (the harness moves a foreground call past its
 timeout to the background, and a background task dies with the agent's turn), so
 `--detach` starts the sweep as a detached process that survives the caller and then
@@ -59,9 +62,12 @@ def sweep(run_dir, config_path, log_name=None, stage="full"):
     suffix = "" if stage == "full" else "-" + stage
     log_path = os.path.join(run_dir, log_name or "verify%s.log" % suffix)
     open(log_path, "w", encoding="utf-8").close()  # truncate once per sweep
+    commands = cfg.get(STAGE_KEY[stage]) or []
+    wave_skip = set(cfg.get("wave_mode_skip") or []) if os.environ.get("WF_WAVE_MODE") == "1" else set()
+    skipped = [c for c in commands if c in wave_skip]
     results, ok = [], True
     try:
-        for cmd in cfg.get(STAGE_KEY[stage]) or []:
+        for cmd in (c for c in commands if c not in wave_skip):
             res = run_cmd(cmd, log_path)
             results.append(res)
             if res["exit"] != 0:
@@ -70,7 +76,8 @@ def sweep(run_dir, config_path, log_name=None, stage="full"):
     finally:
         for cmd in cfg.get("verify_teardown") or []:
             results.append(dict(run_cmd(cmd, log_path), teardown=True))
-    out = {"pass": ok, "stage": stage, "results": results,
+    # Skipped entries are listed apart from results: a reader must see them as not run, not as passed.
+    out = {"pass": ok, "stage": stage, "results": results, "wave_mode_skipped": skipped,
            "log": log_path.replace("\\", "/"),
            "tree_hash": wf_tree.tree_hash() if ok else None}
     # verify.json is the orchestrator's trust anchor: the sweep runs inside the
@@ -239,6 +246,45 @@ def selftest():
         with open(os.path.join(td, "verify.json"), encoding="utf-8") as f:
             assert json.load(f)["pass"] is False, "a stage never overwrites the full verdict"
         assert sweep(td, cfgp, stage="quick")["pass"] is True, "an unset stage list is empty"
+
+        # wave mode: only WF_WAVE_MODE=1 drops the wave_mode_skip entries, from every stage,
+        # and the verdict names them apart from the results.
+        write_cfg({"verify_commands": ["echo build", "echo release", "echo test"],
+                   "verify_final_commands": ["echo smoke"],
+                   "wave_mode_skip": ["echo release", "echo smoke"],
+                   "verify_teardown": ["echo bye"]})
+        saved = os.environ.pop("WF_WAVE_MODE", None)
+        try:
+            for value in (None, "0", "true"):
+                if value is None:
+                    os.environ.pop("WF_WAVE_MODE", None)
+                else:
+                    os.environ["WF_WAVE_MODE"] = value
+                r = sweep(td, cfgp)
+                assert [x["cmd"] for x in r["results"]] == \
+                    ["echo build", "echo release", "echo test", "echo bye"], (value, r)
+                assert r["wave_mode_skipped"] == [], (value, r)
+            os.environ["WF_WAVE_MODE"] = "1"
+            r = sweep(td, cfgp)
+            assert r["pass"] is True and r["tree_hash"] is not None, r
+            assert [x["cmd"] for x in r["results"]] == ["echo build", "echo test", "echo bye"], r
+            assert r["wave_mode_skipped"] == ["echo release"], r
+            log = open(os.path.join(td, "verify.log"), encoding="utf-8").read()
+            assert "=== echo release" not in log and "=== echo test" in log
+            with open(os.path.join(td, "verify.json"), encoding="utf-8") as f:
+                assert json.load(f)["wave_mode_skipped"] == ["echo release"]
+            # a stage whose every entry is skipped is an empty sweep: it passes.
+            r = sweep(td, cfgp, stage="final")
+            assert r["pass"] is True and r["wave_mode_skipped"] == ["echo smoke"], r
+            assert [x["cmd"] for x in r["results"]] == ["echo bye"], r
+            # the detached process inherits the switch.
+            detach(td, cfgp)
+            code, out = wait(td, budget=30, poll=0.2)
+            assert code == 0 and out["wave_mode_skipped"] == ["echo release"], out
+        finally:
+            os.environ.pop("WF_WAVE_MODE", None)
+            if saved is not None:
+                os.environ["WF_WAVE_MODE"] = saved
 
         # detach: the sweep outlives the launcher; wait collects the verdict and clears
         # the stale one first.
