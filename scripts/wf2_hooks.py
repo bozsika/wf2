@@ -3,8 +3,8 @@
 
 `pre` (PreToolUse): the range-read and raw-build denials, the role's edit fence, and the
 soft cap on rounds. `post` (PostToolUse on Edit/Write): one line per KB doc owning the edited
-path, off unless wf2.path_triggers is set: a replay over past dispatches found 5-7 % recall at
-~34 KB per dispatch. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
+path, which is how a build agent learns of an implementation-time failure mode before its next
+edit there; about 280 bytes per doc. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
 WF2_ROLE, WF2_SOFT_CAP (0 = record only), WF2_EDIT_ONLY / WF2_EDIT_DENY (regex / json file
 of forbidden paths), WF2_KB_PATHS (json from the driver)."""
 import json
@@ -17,7 +17,7 @@ from kb_retrieve import glob_to_re, norm
 
 MAX_READ_LIMIT = 400
 LONG_FILE_LINES = 300
-MAX_KB_HITS = 10
+MAX_KB_HITS = 30
 WRAP_UP = "wrap up: write your summary and return it now, in the shape your prompt asks for"
 
 RAW_COMMANDS = [
@@ -134,7 +134,7 @@ def pre(hook, env):
 
 
 def post(hook, env):
-    """`KB hit: <path> — <description>` as extra context, once per doc, ten per session at most."""
+    """`KB hit: <path> — <description>` as extra context, once per doc, MAX_KB_HITS per session."""
     table = env.get("WF2_KB_PATHS")
     ti = hook.get("tool_input") or {}
     if not table or not ti.get("file_path") or not os.path.exists(table):

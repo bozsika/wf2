@@ -8,6 +8,9 @@ Brief: `{brief}`. Read it first. It names the spec file and the line range of ev
 leaves out: read the range a criterion needs, never the whole spec.
 
 - **Failure modes.** Read every doc the brief marks `read in full` before editing a file it owns.
+- **`KB hit: <path> — <description>`** may appear after an edit: that doc owns the file. Read it
+  before your next edit there when the description bears on what you are changing; skip it when
+  it plainly does not.
 - **Unexplained error** (build failure, exception, a test red for no visible reason): grep the
   KB for its distinctive string before debugging (`grep -rl "<phrase>" docs/ai`); failure-mode
   docs are keyed on exactly these symptoms.

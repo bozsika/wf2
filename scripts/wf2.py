@@ -62,7 +62,7 @@ DEFAULTS = {
     "test": {"build": None, "run": None},
     "ticket": {"transition": None, "comment_instruction": None},
     "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
-    "path_triggers": False,
+    "path_triggers": True,
     "tier": {"large_extract_bytes": 15000, "large_criteria": 12},
 }
 
