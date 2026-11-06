@@ -11,7 +11,7 @@ Arguments: `$ARGUMENTS` — epic spec file, plus optional `--user-verify`.
 
 ## Setup
 
-As `/wf:task` setup, but `--workflow epic`. `RUN` naming follows the same ticket-or-date-slug rule as `/wf:task` Setup step 2. Run phase 0 retrieval on the epic spec and record with `set-kb`.
+As `/wf:task` setup, but `--workflow epic`; also write `git rev-parse HEAD` to `$RUN/start-commit.txt` — the final stage's change detection needs the epic's starting point once subtask commits have cleaned the tree. `RUN` naming follows the same ticket-or-date-slug rule as `/wf:task` Setup step 2. Run phase 0 retrieval on the epic spec and record with `set-kb`.
 
 ## 1 — Decompose
 
@@ -38,7 +38,7 @@ Repeat until `MF next-ready --run-dir "$RUN"` prints `next: null`:
     <the epic's coverage>`, then dispatch phase 0 as usual with Already selected: <that list>
     and `--exclude <that list>` on the index invocation — the agent reads only the docs the
     epic did not already pick, and subtasks routinely need several of those. Append the
-    returned docs, drop any `Drop:` paths, exactly as the rerun does.
+    returned docs, drop any `Drop:` paths; the task pipeline's own KB path additions then apply.
   - **Final stage**: the loop gate's `--stage final` run (config `verify_final_commands`,
     typically a host boot) is skipped per subtask — `set-verification` is recorded in its
     place, after the loop gate's `verify.json` checks. It runs once per epic, at the start of §3. The per-subtask commits keep
@@ -53,7 +53,7 @@ Repeat until `MF next-ready --run-dir "$RUN"` prints `next: null`:
 ## 3 — Integrate-verify
 
 First, with config `verify_final_commands` non-empty, run the epic's one final stage yourself:
-`python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --stage final --detach` — foreground, 600000ms
+`WF_SMOKE_SINCE=$(cat "$RUN/start-commit.txt") python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --stage final --detach` (the env var lets a change-gated boot see the subtasks' commits, not just the dirty tree) — foreground, 600000ms
 timeout, repeated with `--wait` while it exits 3. A red or missing `$RUN/verify-final.json` is
 integrate-verify's finding: name `$RUN/verify-final.log` in the dispatch below, so a `FAIL` takes
 the integrate-fix path.

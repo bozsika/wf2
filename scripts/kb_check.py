@@ -12,13 +12,15 @@ import sys
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kb_retrieve import parse_frontmatter, norm, glob_to_re
+from kb_retrieve import parse_frontmatter, norm, glob_to_re, is_broad
 
 VALID_FOLDERS = {"decisions", "domain", "conventions", "failure-modes"}
 SIZE_CAP_LINES = 150
 RESIDENT_CAP_BYTES = 10000
 DEDUP_JACCARD = 0.5
 STALE_AFTER_DAYS = 180
+BROAD_RATIO = 0.20   # path globs matching more of the window's commits than this are broad
+BROAD_WINDOW = 150   # most recent non-merge commits replayed
 
 DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 
@@ -47,6 +49,104 @@ def tracked_files(repo_root):
     if out.returncode != 0:
         return None
     return [norm(l) for l in out.stdout.splitlines() if l]
+
+
+def commit_files(repo_root, window=BROAD_WINDOW):
+    """Changed-file sets of the last `window` non-merge commits (empty commits
+    dropped), from one git call; None when git is unavailable."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo_root, "-c", "core.quotepath=off", "log", "-%d" % window,
+             "--no-merges", "--name-only", "--pretty=format:%x01"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    commits = []
+    for chunk in out.stdout.split("\x01"):
+        files = {norm(l) for l in chunk.splitlines() if l.strip()}
+        if files:
+            commits.append(files)
+    return commits
+
+
+def broad_report(metas, commits):
+    """(candidates, stale): docs whose path globs match more than BROAD_RATIO of
+    commits and are not flagged, and docs flagged `broad: true` that no longer
+    exceed it. A doc matches a commit when any changed file matches any glob."""
+    if not commits:
+        return [], []
+    every = set().union(*commits)
+    cand, stale = [], []
+    for rel in sorted(metas):
+        meta = metas[rel]
+        trig = meta.get("triggers")
+        pats = trig.get("paths") if isinstance(trig, dict) else None
+        if not pats:
+            continue
+        rxs = [glob_to_re(p) for p in pats]
+        hit = {f for f in every if any(rx.match(f) for rx in rxs)}
+        ratio = sum(1 for c in commits if c & hit) / len(commits)
+        entry = {"path": rel, "ratio": round(ratio, 2)}
+        if is_broad(meta):
+            if ratio <= BROAD_RATIO:
+                stale.append(entry)
+        elif ratio > BROAD_RATIO:
+            cand.append(entry)
+    return cand, stale
+
+
+def add_broad_flag(raw):
+    """Bytes of a doc with `broad: true` inserted right after its `triggers:`
+    block, using that block's line ending. Everything else is byte-identical.
+    Returns None when the doc has no frontmatter, no triggers block, or is
+    already flagged."""
+    text = raw.decode("utf-8", errors="surrogateescape")
+    lines = text.splitlines(keepends=True)
+    start = 1 if lines and lines[0].lstrip("﻿").rstrip("\r\n").rstrip() == "---" else None
+    if start is None:
+        return None
+    end = next((i for i in range(start, len(lines))
+                if lines[i].rstrip("\r\n").rstrip() == "---"), None)
+    if end is None:
+        return None
+    trig = None
+    for i in range(start, end):
+        key = lines[i]
+        if key[:1] in (" ", "\t") or not key.strip():
+            continue
+        if key.startswith("broad:"):
+            return None
+        if key.startswith("triggers:"):
+            trig = i
+    if trig is None:
+        return None
+    last = trig
+    for i in range(trig + 1, end):
+        if not lines[i].strip():
+            continue
+        if lines[i][:1] not in (" ", "\t"):
+            break
+        last = i
+    eol = lines[last][len(lines[last].rstrip("\r\n")):] or "\n"
+    lines.insert(last + 1, "broad: true" + eol)
+    return "".join(lines).encode("utf-8", errors="surrogateescape")
+
+
+def fix_broad(kb_dir, candidates):
+    """Write `broad: true` into every candidate doc; returns the paths changed."""
+    changed = []
+    for c in candidates:
+        fp = os.path.join(kb_dir, c["path"])
+        with open(fp, "rb") as f:
+            raw = f.read()
+        new = add_broad_flag(raw)
+        if new is not None and new != raw:
+            with open(fp, "wb") as f:
+                f.write(new)
+            changed.append(c["path"])
+    return changed
 
 
 def check_doc(fp, kb_root, repo_root=".", today=None, tracked=None):
@@ -150,7 +250,9 @@ def scan(kb_dir, repo_root=".", residents=(), today=None):
             size = os.path.getsize(rp)
             resident.append({"path": norm(rp), "bytes": size,
                              "oversize": size > RESIDENT_CAP_BYTES})
-    return {"problems": per_doc, "dedup_candidates": dedup, "resident": resident}
+    cand, stale = broad_report(metas, commit_files(repo_root))
+    return {"problems": per_doc, "dedup_candidates": dedup, "resident": resident,
+            "broad_candidates": cand, "broad_stale": stale}
 
 
 def selftest():
@@ -267,6 +369,57 @@ def selftest():
         assert not any("dead path glob: src/**" in p for p in probs), probs
         probs, _ = check_doc(gd, kb, td, now, tracked=None)
         assert not any("dead path glob" in p for p in probs), probs
+
+        # broad: replay over a throwaway repo -- 9 of 10 commits touch src/, 1 touches rare/
+        rp = os.path.join(td, "repo")
+        os.makedirs(os.path.join(rp, "src"))
+        os.makedirs(os.path.join(rp, "rare"))
+        git = ["git", "-C", rp, "-c", "user.name=t", "-c", "user.email=t@t",
+               "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false",
+               "-c", "core.safecrlf=false"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        for i in range(10):
+            target = os.path.join(rp, "rare" if i == 5 else "src", "f.txt")
+            with open(target, "a", encoding="utf-8") as f:
+                f.write("%d\n" % i)
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-q", "-m", "c%d" % i], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "empty"], check=True)
+        commits = commit_files(rp)
+        assert len(commits) == 10, commits   # empty commit dropped
+
+        def bmeta(glob, flagged=False):
+            m = {"triggers": {"paths": [glob]}}
+            if flagged:
+                m["broad"] = "true"
+            return m
+        cand, stale = broad_report({
+            "conventions/over.md": bmeta("src/**"),
+            "conventions/under.md": bmeta("rare/**"),
+            "conventions/flagged.md": bmeta("src/**", True),
+            "conventions/stale.md": bmeta("rare/**", True),
+            "conventions/nopaths.md": {"triggers": {"keywords": ["k"]}}}, commits)
+        assert cand == [{"path": "conventions/over.md", "ratio": 0.9}], cand
+        assert stale == [{"path": "conventions/stale.md", "ratio": 0.1}], stale
+        assert broad_report({"x.md": bmeta("src/**")}, None) == ([], [])  # no git: fail open
+        assert commit_files(os.path.join(td, "nogit")) is None
+
+        # --fix-broad: one inserted line after the triggers block, all else byte-identical
+        raw = (b"---\nname: o\ndescription: d\ntriggers:\n  keywords: [k]\n"
+               b"  paths: [\"src/**\"]\nrefs: [\"src/x.py\"]\nverified: 2026-05-01\n---\nBody")
+        new = add_broad_flag(raw)
+        assert new == raw.replace(b"refs:", b"broad: true\nrefs:", 1), new
+        assert add_broad_flag(new) is None
+        crlf = raw.replace(b"\n", b"\r\n")
+        assert add_broad_flag(crlf) == crlf.replace(b"refs:", b"broad: true\r\nrefs:", 1)
+        last = b"---\nname: o\ntriggers:\n  paths: [\"src/**\"]\n---\nBody\n"
+        assert add_broad_flag(last) == last.replace(b"---\nBody", b"broad: true\n---\nBody")
+        assert add_broad_flag(b"no frontmatter\n") is None
+        doc("conventions/over.md", "over", ["k"], ["src/x.py"])
+        fixed = fix_broad(kb, [{"path": "conventions/over.md"}])
+        assert fixed == ["conventions/over.md"]
+        with open(os.path.join(kb, "conventions", "over.md"), encoding="utf-8") as f:
+            assert "triggers:\n  keywords: [k]\nbroad: true\nrefs:" in f.read()
     print("kb_check selftest OK")
 
 
@@ -277,13 +430,18 @@ def main(argv=None):
     ap.add_argument("--resident", nargs="*",
                     default=["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md"])
     ap.add_argument("--today", help="YYYY-MM-DD; override the staleness clock (testing)")
+    ap.add_argument("--fix-broad", action="store_true",
+                    help="write `broad: true` into every broad candidate, then report")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
         return
     today = date.fromisoformat(args.today) if args.today else None
-    print(json.dumps(scan(args.kb_dir, args.repo_root, args.resident, today), indent=2))
+    report = scan(args.kb_dir, args.repo_root, args.resident, today)
+    if args.fix_broad:
+        report["broad_fixed"] = fix_broad(args.kb_dir, report["broad_candidates"])
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

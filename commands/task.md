@@ -59,22 +59,20 @@ loop phases, not doc bodies (generate it first:
 
 The return carries the plan's file list. `BLOCKED` → escalate. `MF phase-end --phase plan --status pass --agent-tokens <n> --artifact plan.md`.
 
-**Retrieval rerun** (subagent, as phase 0 with `--attempt 2`): the plan is the richer
-task text, and its file list fires path triggers the spec's own named files may have
-missed. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/plan.md`, the index
-script invocation carrying `--paths <plan file list>`, `--exclude <the current selected
-list>` (the agent picks only additions, so it never reads the selected docs' lines) and
-**no `--phase`** — this rerun is where the implementation-time failure modes phase 0
-never saw become selectable. Already selected: <the current selected list>. Append the returned docs
-(`MF set-kb --append --docs <new paths>`) and drop any `Drop:` paths
-(`MF set-kb --remove --docs <paths>`). The manifest records the **full selected** list.
+**Path additions** (script, no agent): the plan's file list fires path triggers the
+spec's own text never could, and that is where the implementation-time failure modes
+phase 0 never saw come in. Run
+`python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB" --paths <plan file list> --exclude <the current selected list>`
+and append every line marked `[PATH-HIT]` (its path only) with
+`MF set-kb --append --docs <paths>`. Docs flagged `broad: true` never path-hit, so the
+addition is a handful of docs owning exactly the files the plan names. No retrieval
+agent reruns after phase 0. The manifest records the **full selected** list.
 
 **Per-phase doc lists (lazy).** The loop phases get a *list file*, not doc bodies: each
-line is `path :: phases :: description :: keywords`, and the phase agent reads a doc's
-body only when its own rules say to — most selected docs are never read by most phases,
-which is the point. Generate both files now, and **regenerate them after any later
-`set-kb` mutation** (the failure rerun below) — a stale list silently strips appended docs:
-`python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB" --restrict-to <selected paths…> --phase implement --with-keywords --paths <plan file list> > "$RUN/kb-implement.md"`,
+line is `path :: phases :: description`, and the phase agent reads a doc's body only
+when its own rules say to — most selected docs are never read by most phases, which is
+the point. Generate both files now:
+`python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB" --restrict-to <selected paths…> --phase implement --paths <plan file list> > "$RUN/kb-implement.md"`,
 and again with `--phase review > "$RUN/kb-review.md"`. The `--phase` filter is the pure
 frontmatter filter on each doc's `phases:` key (`commands/init.md`'s KB README template
 defines it); `# missing:` lines mark docs deleted since selection — harmless, the agents
@@ -84,8 +82,8 @@ skip them.
 
 The loop is 3→4→5 only. Research and planning never rerun inside it; retrieval reruns only as the loop gate's failure rerun below.
 
-**3 Implement** — `MF phase-start --phase implement --attempt A`. On A > 1 or S > 1, delete `$RUN/verify.json` and `$RUN/verify-final.json` first (never the `.log` files — they are the retry's findings input): the downgrade rule below reads that file, and a green verdict left by a prior attempt or segment must not vouch for a tree the next dispatch is about to change. Dispatch:
-> Read and follow `$PROMPTS/implement-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB list: `$RUN/kb-implement.md`; on A > 1 after a review `FAIL`, additionally KB must-read: <the narrowed implement list from the loop gate — those back the findings, read them in full>. KB dir: `$KB` (index: `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB"`). Sweep: `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --detach` (foreground, 600000ms timeout; exit 0 = verdict in `verify.json`, exit 2 = sweep died and a red `verify.json` was written, exit 3 = still running → repeat the same call with `--wait` in place of `--detach` until it exits 0 or 2). Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Segment: S of 3. Continuation (S > 1): `$RUN/handoff.md`. Prior findings (A > 1): whichever exist of `$RUN/review-<A-1>.md`, `$RUN/verify.log` and `$RUN/verify-final.log`. Carried findings: <the prior subtask's review artifact path when an epic handed one over (its `## Carry forward` section); omit otherwise>.
+**3 Implement** — `MF phase-start --phase implement --attempt A`. **Brief** (once per run, before the first dispatch, every entry point included): with config `brief_command` set, run it with `{spec}` → `$RUN/spec.md` and `{out}` → `$RUN/brief.md`; `BRIEF` = `$RUN/brief.md` — the project's extract of the spec (the sections an implementer reads whole, plus the project's rules digest), naming the spec file and the line ranges of what it leaves out. Without the key, `BRIEF` = `$RUN/spec.md`. Plan and review still read the spec itself. On A > 1 or S > 1, delete `$RUN/verify.json`, `$RUN/verify-quick.json` and `$RUN/verify-final.json` first (never the `.log` files — they are the retry's findings input): the downgrade rules below read those files, and a green verdict left by a prior attempt or segment must not vouch for a tree the next dispatch is about to change. Dispatch:
+> Read and follow `$PROMPTS/implement-phase.md`. Brief: `$BRIEF`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB list: `$RUN/kb-implement.md`; on A > 1 after a review `FAIL`, additionally KB must-read: <the narrowed implement list from the loop gate — those back the findings, read them in full>. KB dir: `$KB` (index: `python "$SCRIPTS/kb_retrieve.py" --index --kb-dir "$KB"`). Sweep: `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --detach` (foreground, 600000ms timeout; exit 0 = verdict in `verify.json`, exit 2 = sweep died and a red `verify.json` was written, exit 3 = still running → repeat the same call with `--wait` in place of `--detach` until it exits 0 or 2). Tools: <config `phase_tools.implement`>. Probes: <the plan's `PROBES` lines> (if any). Attempt: A. Segment: S of 3. Continuation (S > 1): `$RUN/handoff.md`. Prior findings (A > 1): whichever exist of `$RUN/review-<A-1>.md`, `$RUN/verify.log`, `$RUN/verify-quick.log` and `$RUN/verify-final.log`. Carried findings: <the prior subtask's review artifact path when an epic handed one over (its `## Carry forward` section); omit otherwise>.
 
 **Segments.** An implement dispatch is capped at ~100 tool calls (the prompt's context budget); a task that needs more hands itself over instead of running on at peak context. S starts at 1 per attempt. A `CONTINUE` return → `MF phase-end --phase implement --attempt A --status pass --agent-tokens <n> --artifact handoff.md`, then `MF phase-start --phase implement --attempt A` again and re-dispatch the same prompt with S+1 and the `Continuation:` line — same attempt, fresh subagent, no review in between (metrics already sum multiple dispatches of one phase attempt). `CONTINUE` with no `$RUN/handoff.md` on disk, or from S = 3, is a protocol slip: treat it as `SWEEP-FAIL` with findings "segment cap exhausted, last return: <text>" so the loop gate sees it — and on that path keep `handoff.md` and name it in the retry's Prior findings line, it is the best account of where the attempt stood (there may be no `verify.log` at all). On every other non-`CONTINUE` end of an attempt delete `$RUN/handoff.md` — a stale handoff must not steer the next attempt.
 
@@ -93,7 +91,7 @@ The sweep is implement's exit gate: it runs every `verify_commands` entry, write
 `MF phase-end` accordingly: `DONE` (with `verify.json` green) → `--status pass`; `CONTINUE` → the segment rule above; `SWEEP-FAIL` → `--status fail`, then the loop gate; `PLAN-DEFECT`/`BLOCKED` → `--status fail`, then escalate per the loop gate.
 
 **4 Review** — fresh subagent, clean context. `MF phase-start --phase review --attempt A`; dispatch:
-> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB list: `$RUN/kb-review.md`; on A > 1 after a review `FAIL`, additionally KB must-read: <the narrowed review list from the loop gate — read those in full>. KB dir: `$KB`. Review tools: <config `phase_tools.review`>. Sweep (after inline fixes only): `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --detach` (foreground, 600000ms timeout; exit 0 = verdict in `verify.json`, exit 2 = sweep died and a red `verify.json` was written, exit 3 = still running → repeat the same call with `--wait` in place of `--detach` until it exits 0 or 2). Attempt: A. Epic position: <`single` for a standalone task; `n of N` for an epic subtask, `n of N (last)` when no subtask follows — epic.md supplies it>. Write `$RUN/review-<A>.md`; on A > 1 the prior findings are `$RUN/review-<A-1>.md`.
+> Read and follow `$PROMPTS/review-phase.md`. Spec: `$RUN/spec.md`. Plan: `$RUN/plan.md`. Run dir: `$RUN`. KB list: `$RUN/kb-review.md`; on A > 1 after a review `FAIL`, additionally KB must-read: <the narrowed review list from the loop gate — read those in full>. KB dir: `$KB`. Review tools: <config `phase_tools.review`>. Sweep (after inline fixes only, quick stage): `python "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --stage quick` (foreground, 600000ms timeout; verdict in `verify-quick.json`). Attempt: A. Epic position: <`single` for a standalone task; `n of N` for an epic subtask, `n of N (last)` when no subtask follows — epic.md supplies it>. Write `$RUN/review-<A>.md`; on A > 1 the prior findings are `$RUN/review-<A-1>.md`.
 `MF phase-end --phase review --attempt A --status <pass|fail> --agent-tokens <n> --artifact review-<A>.md` — `PLAN-DEFECT` also maps to `--status fail`, then escalate per the loop gate.
 
 Each attempt writes its own file — attempt 1's findings are usually the run's most valuable output and must not be overwritten by a later pass that had less to say.
@@ -110,11 +108,10 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   verdict. Otherwise: `MF set-verification --run-dir "$RUN" --source auto --tree-hash <the output
   of `python "$SCRIPTS/wf_tree.py" tree-hash`>` — with no `Fixed inline` in the return, review
   changed no files and the hash names implement's swept tree; a `PASS` carrying
-  `Fixed inline: <n>` means the reviewer edited and re-swept, so first read `$RUN/verify.json`
-  and downgrade a missing or red file to `SWEEP-FAIL` exactly as in phase 3 — the reviewer's
-  edits are code changes and its sweep is what vouches for them; `Fixed inline: <n>
-  (comment-only)` means the reviewer proved the delta had no code line and ran the quick
-  stage, so the file to read is `$RUN/verify-quick.json` instead. Then, with config
+  `Fixed inline: <n>` means the reviewer edited and verified its edits with the quick stage
+  plus the edited test classes, so first read `$RUN/verify-quick.json` and downgrade a missing
+  or red file to `SWEEP-FAIL` exactly as in phase 3 — the reviewer's edits are code changes
+  and that verdict file is what vouches for them. Then, with config
   `verify_final_commands` non-empty, run the once-per-run stage yourself: `python
   "$SCRIPTS/wf_verify.py" --run-dir "$RUN" --stage final --detach` — foreground, 600000ms
   timeout, repeated with `--wait` while it exits 3; it writes `$RUN/verify-final.json` and `.log`. A red or missing
@@ -122,9 +119,9 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   `$RUN/verify-final.log`) — the loop's sweeps deliberately skip these checks per attempt.
   Only after it is green: `MF set-verification …`. Either way the hash computed
   now names a swept tree and lets an epic's integrate-verify skip a provably redundant
-  re-sweep. → Phase 6. A `PASS` with warnings is a pass: warnings
-  ride the writeback (pass them as `Lessons:`) or the next task — never spend an implement
-  attempt on them. Any code-touching dispatch costs its full cold-start (context floor plus a
+  re-sweep. → Phase 6. A `PASS` is a pass: the artifact carries no warnings by design, and
+  its `## Lessons` lines ride the writeback — never spend an implement attempt on anything a
+  `PASS` artifact says. Any code-touching dispatch costs its full cold-start (context floor plus a
   mandatory build-and-test cycle) no matter how small the diff, so "it's only a one-line
   cleanup" never makes the pass cheap. A finding that genuinely must land this run is the
   reviewer's call to make via `FAIL` or its inline-fix lane, not yours to re-add after a
@@ -133,16 +130,7 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
   - Default (`no_stops` false), or the blocker names a **security** exposure (always, `no_stops` notwithstanding): `MF set-status --status waiting_user --kind escalation --question "<the question for the user>"`, tell the user, **stop**. A wrong plan is never re-derived in the loop.
   - `no_stops` true (non-security): decide it yourself — the cleanest, best-engineered answer: the one a senior reviewer with no time or cost pressure would pick, placed at the seam every caller routes through. Diff size, run cost and reversibility are never tie-breakers toward less. An answer that leaves asked-for behaviour undone (scope out, defer, follow-up, accept a limitation) is never self-decided — stop as in the default branch. Write decision + reasoning + the rejected alternatives + what would reverse it to `$RUN/escalation-answer.md`, then continue exactly as `/wf:resume` would with that answer: re-run the escalating phase with the file as extra input. Every auto-decided escalation is surfaced prominently in the report — decide-and-log, never decide-and-bury.
 - Otherwise (review `FAIL`) and A < loop_limit → back to 3 with A+1; findings travel only as file paths. A review `FAIL` additionally triggers, before the re-dispatch:
-  - **Failure retrieval rerun** (subagent, as phase 0 with the next `--attempt`): actual
-    changed files beat the plan's forecast, and findings text matches docs the spec never
-    did. Dispatch `$PROMPTS/retrieve-phase.md` with Task file: `$RUN/review-<A>.md`, the
-    index script invocation carrying `--paths <the `changed` list from `python
-    "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>`, `--exclude <the current selected list>`
-    and **no `--phase`** — the
-    implement-time failure modes this rerun exists to find are hidden from the
-    plan-scoped view — and Already selected: <the current selected list>. Append the returned docs (`MF set-kb --append`); drop any `Drop:`
-    paths (`MF set-kb --remove`). The selected set changed: **regenerate
-    `$RUN/kb-implement.md` and `$RUN/kb-review.md`** per the Per-phase doc lists step.
+  - **Path additions** (script, as after the plan): `--paths <the `changed` list from `python "$SCRIPTS/wf_tree.py" changed --run-dir "$RUN"`>` — actual changed files beat the plan's forecast. Append the `[PATH-HIT]` paths; when anything was appended, **regenerate `$RUN/kb-implement.md` and `$RUN/kb-review.md`** per the Per-phase doc lists step. No retrieval agent.
   - **Narrowed doc lists** (script): `python "$SCRIPTS/kb_retrieve.py" --kb-line "<the review return's `KB:` line content>" --appended <newly appended paths…>` — prints the implement and review retry must-read lists (the reviewer's explicit call rides as-is into both; appended docs filter per phase; missing files are dropped and reported). These ride the retry dispatches as `KB must-read:` alongside the list files. `KB: none` with nothing appended → the retry runs on the findings file and the list files alone. A `FAIL` return **missing** the `KB:` line is a reviewer slip — dispatch with the list files only rather than silently stripping all KB context. A `SWEEP-FAIL` re-dispatch changes nothing here: list files, no must-read.
 - A == loop_limit → `MF set-status --run-dir "$RUN" --status skipped`; report what kept failing and that state is saved for `/wf:resume <run-id>`; **stop**.
 
@@ -150,7 +138,7 @@ Each attempt writes its own file — attempt 1's findings are usually the run's 
 
 `MF phase-start --phase writeback`; dispatch:
 > Read and follow `$PROMPTS/writeback-phase.md`. Run dir: `$RUN`. KB dir: `$KB`. Repo root: `.`. Gate script: `$SCRIPTS/wf_gate.py`. Lessons (omit when you observed none): <lessons the orchestrator observed this run that the artifacts may not carry — one line each>.
-`MF phase-end --phase writeback --status pass --agent-tokens <n>`.
+`MF phase-end --phase writeback --status pass --agent-tokens <n>`. The review artifact's `## Lessons` section is part of what writeback reads; nothing is relayed through you.
 
 **On-end hooks** (config `on_end` non-empty only — default `[]`, nothing runs):
 `MF phase-start --phase on-end`; dispatch one subagent (`phase_agents.writeback`) with every

@@ -153,6 +153,9 @@ overwrite.
       implement/review load a doc's body when a keyword matches what they
       see — and failure-time grep bait: put the distinctive identifiers and
       symptoms (type/member names, error codes, exception phrasings) there.
+      broad: true (optional) — the doc's paths: globs match over 20% of recent
+      commits, so they never fire by path; the doc stays listed and selectable
+      by description. `kb_check.py --fix-broad` sets it.
 
 Then sanity-run:
 `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_retrieve.py" --kb-dir .claude/kb --task-text smoke`

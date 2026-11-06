@@ -14,7 +14,7 @@ pipeline you are resuming, the `SCRIPTS`/`PROMPTS`/`MF` shorthand, and the
 `RUN` = `.claude/wf/runs/$ARGUMENTS`. Read state: `MF read --run-dir "$RUN"`.
 
 Pipeline order (workflow `task`, and each epic subtask):
-retrieve → research (conditional) → plan (+ retrieval rerun) →
+retrieve → research (conditional) → plan (+ KB path additions, script) →
 [implement (sweep is its exit gate) → review → loop gate] × loop_limit → writeback →
 on-end hooks (config `on_end`; nothing to resume when empty). An epic's hooks run
 once at epic level, never inside a resumed subtask.

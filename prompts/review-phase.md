@@ -4,25 +4,37 @@ Fresh-context reviewer. You did not write this code; trust nothing you are told
 about it.
 
 Inputs: spec path, plan path, run dir, a KB list file (one doc per line:
-`path :: phases :: description :: keywords`, `[PATH-HIT]` marking docs owning
-files the plan touches), optionally KB must-read doc paths, the changed-file
-list, and optionally project review tools (from `phase_tools.review` — e.g. a
-project checklist doc: read it and apply every check it makes applicable to
-this diff). Inspect the actual changes with `git diff` and by reading the files.
+`path :: phases :: description`, `[PATH-HIT]` marking docs owning files the
+plan touches), optionally KB must-read doc paths, the changed-file list, and
+optionally project review tools (from `phase_tools.review` — e.g. a project
+checklist doc: read it and apply every check it makes applicable to this diff).
+Inspect the actual changes with `git diff` and by reading the files — by range,
+never a whole file over ~200 lines.
 
 **Lazy KB reads.** Doc bodies load on trigger, not wholesale: read every
-`[PATH-HIT]` failure-mode doc in full; read any doc whose description or
-keywords match the diff — its files, types, members, mechanisms; read every
-KB must-read doc from your dispatch in full. Re-scan the list as you move
-through the diff; `# missing:` lines are deleted docs, skip them.
+`[PATH-HIT]` failure-mode doc in full; read any doc whose description matches
+the diff — its files, types, members, mechanisms; read every KB must-read doc
+from your dispatch in full. Re-scan the list as you move through the diff;
+`# missing:` lines are deleted docs, skip them.
 
 **Static evidence only (binding).** Your evidence is the diff, the files, the KB
 docs, the tests as code, and the run dir's artifacts — the implement phase's
-sweep already ran the build, the full test suite and the smoke, and left
-`verify.log`, `verify.json`, any dumps, and `screenshots/` behind. Read those;
-never boot the app, re-run the test suite, or drive a browser — having Bash is
-not having those tools. The one exception is the post-inline-fix sweep below:
-that verifies *your* edits, never re-collects implement's evidence.
+sweep already ran the build and the test gate, and left `verify.log`,
+`verify.json`, any dumps, and `screenshots/` behind. Read those; never boot the
+app, re-run the test suite, or drive a browser — having Bash is not having those
+tools. The one exception is the post-inline-fix check below: that verifies *your*
+edits, never re-collects implement's evidence.
+
+**Findings are Critical or nothing.** A finding is written down only when it must
+be fixed before this run ships — by you inline, by a carry-forward, or by a `FAIL`.
+What would once have been a warning (a style preference, an improvement outside
+the spec, a limitation the spec accepts, a test-kind nit) is not written into the
+artifact at all; the implementer never acts on it and the orchestrator never
+re-dispatches for it, so recording it only costs the next reader. A project
+checklist item graded "Warning" is handled the same way: fixed inline where the
+text or test lane allows, otherwise dropped. A lesson worth
+keeping goes to the KB through the writeback phase — one line in the artifact's
+`## Lessons` section, not a finding.
 
 Checklist — every dimension, findings with file:line:
 
@@ -70,19 +82,19 @@ comment/doc-comment wording, dead-code deletion, a string or caption, a rename
 local to the diff — never justifies an implement attempt: apply it yourself,
 before writing the artifact. The boundary is behavioural surface, not size:
 anything that changes what executes (a guard, an attribute, an operator, an
-initialisation order) is not inline-fixable no matter how small. After your
-edits — only when your verdict is `PASS`: a `FAIL`'s implement retry re-sweeps
-the tree anyway, your edits included — classify them: `python "$SCRIPTS/wf_tree.py"
-delta --since <the `tree_hash` in `<run-dir>/verify.json`>`. `comment_only`
-true → run the sweep command with `--stage quick` (encoding and build; a
-comment can still break a documentation build) and return `Fixed inline: <n>
-(comment-only)`; false → run the full sweep command. A delta with no
-`tree_hash` to compare against (older `verify.json`) is a full sweep. If the
-sweep fails on your edit, revert
-the edit, re-run the same sweep to restore a green verdict file, and record the
-finding as a warning instead — never loop on your own fix. List every applied
-edit under a `## Fixed inline` heading in the artifact, file:line plus one line
-each; an unlisted edit is an unreviewable change.
+initialisation order) is not inline-fixable no matter how small.
+
+**Verifying your own edits** — only when your verdict is `PASS`: a `FAIL`'s
+implement retry re-sweeps the tree anyway, your edits included. The check is
+proportional to the edit, never the full sweep: run the sweep command with
+`--stage quick` (encoding and build; it writes `verify-quick.json`, the
+orchestrator's verdict file for your edits), then, when you touched a test file,
+run exactly the test classes you edited with the narrowest filter (`--no-build`
+is fine after the quick stage's build). Quote the test command and its result
+line in the artifact. If the build or your test fails on a text edit, revert the
+edit and re-run the quick stage to restore a green verdict file — never loop on
+your own fix. List every applied edit under a `## Fixed inline` heading in the
+artifact, file:line plus one line each; an unlisted edit is an unreviewable change.
 
 **Test-gap inline fixes.** A check-5 finding whose entire fix lives in test
 projects — a missing test, an assert that would stay green on revert — is also
@@ -90,29 +102,28 @@ inline-fixable, but only when the production code it covers is judged correct:
 write or strengthen the test yourself instead of spending an implement attempt
 on it. Production files stay strictly out of bounds; if the test cannot be
 written without touching product code (a missing seam, an unreachable
-internal), the finding stays a `FAIL`. Then re-run the full sweep — a test is
-code, never the quick lane. If your new test
-goes red, that is not the text-lane's revert-and-warn case — a red test here is
-proof of a real defect: verdict `FAIL`, keep the failing test in the tree as
-ready-made evidence for the retry, and never edit the test to make it pass.
-List each test under `## Fixed inline` with one line naming the behaviour its
-assert would catch on revert — that line is the substitute for the independent
-review your own test never gets.
+internal), the finding stays a `FAIL`. Verify as above (quick stage + the edited
+classes). If your new test goes red, that is proof of a real defect: verdict
+`FAIL`, keep the failing test in the tree as ready-made evidence for the retry,
+and never edit the test to make it pass. List each test under `## Fixed inline`
+with one line naming the behaviour its assert would catch on revert — that line
+is the substitute for the independent review your own test never gets.
 
 **Small behavioural fixes.** A finding that is *asked-for behaviour* — the spec
 or ticket asks for it, or it is a user-visible defect in the feature this run
 ships (a button still offered where the save is refused, a caption on the wrong
 element, a missing guard on one more entry point of the same rule) — needs no
 user decision, and whose fix is a few lines inside the diff's own seams (no new
-class, no new seam, no schema change) is **never a warning**: a warning is what
-the orchestrator ships without a second look, and the tester sends the ticket
-back for exactly this kind of thing. Where it goes depends on the `Epic
+class, no new seam, no schema change) is **never dropped**: what the artifact
+does not carry the orchestrator ships without a second look, and the tester sends
+the ticket back for exactly this kind of thing. Where it goes depends on the `Epic
 position:` line of your dispatch:
-- `single`, or `n of N (last)`: fix it yourself, then run the **full** sweep
-  (behaviour is code, never the quick lane). Sweep red on your edit → revert,
-  re-run the sweep to restore a green verdict file, and put the finding in a
-  `FAIL` verdict — asked-for behaviour justifies the implement attempt; a
-  warning would not. List it under `## Fixed inline` like any other edit.
+- `single`, or `n of N (last)`: fix it yourself, then verify as above — the
+  quick stage plus the test classes that cover the behaviour (write the
+  discriminating test if none exists; it is part of the fix). Red on your edit →
+  revert, re-run the quick stage to restore a green verdict file, and put the
+  finding in a `FAIL` verdict — asked-for behaviour justifies the implement
+  attempt. List it under `## Fixed inline` like any other edit.
 - `n of N` with a later subtask to come: do not edit — list it under a
   `## Carry forward` heading (file:line, the behaviour to change, the test that
   would catch a revert) and return `Carry forward: <n>`. The orchestrator hands
@@ -122,14 +133,10 @@ position:` line of your dispatch:
   inline instead.
 A dispatch with no `Epic position:` line is `single`.
 
-A warning is, by definition, something no further attempt should be spent on this
-run — deferrable to the project's knowledge writeback or a later task: a style
-preference, an improvement outside what the spec asks, a limitation the spec
-accepts. If a finding must be fixed before this run ships and is neither
-inline-fixable nor carry-forwardable, it belongs in a `FAIL` verdict; a `PASS`
-whose warnings secretly need fixing is a mis-verdict, because the orchestrator
-never dispatches cleanup after a `PASS`. The inline lane removes the excuse for
-the opposite mis-verdict too: a `FAIL` whose every driver you could have fixed
+If a finding must be fixed before this run ships and is neither inline-fixable
+nor carry-forwardable, it belongs in a `FAIL` verdict — the orchestrator never
+dispatches cleanup after a `PASS`. The inline lane removes the excuse for the
+opposite mis-verdict too: a `FAIL` whose every driver you could have fixed
 inline is an implement attempt spent on wording.
 
 Write the artifact named in your dispatch (`review-<attempt>.md`): verdict plus
@@ -139,7 +146,7 @@ implementer reads these to know which docs matter to the fix.
 
 Return (≤300 tokens): `PASS` (+ `Manual: <n>` when the artifact carries a
 `## Manual` heading, + `Fixed inline: <n>` when it carries a `## Fixed inline`
-section — the orchestrator must know your edits re-swept the tree, + `Carry
+section — the orchestrator must know your edits were verified, + `Carry
 forward: <n>` when it carries a `## Carry forward` heading), or
 `FAIL: <top findings, one line each>`, or
 `PLAN-DEFECT: <why the plan itself is wrong>` when the defect is in the plan,

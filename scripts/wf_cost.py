@@ -50,14 +50,23 @@ def first_text(content):
     return ""
 
 
+HEAD_SCAN_LINES = 10
+
+
 def scan_transcript(path):
     """One subagent transcript -> phase-dispatch record, or None if not a wf phase."""
     with open(path, encoding="utf-8") as f:
-        try:
-            head = json.loads(f.readline())
-        except (json.JSONDecodeError, ValueError):
-            return None
-        if head.get("type") != "user":
+        # Metadata records (`session-owner` and the like) may precede the first prompt.
+        head = None
+        for _ in range(HEAD_SCAN_LINES):
+            try:
+                row = json.loads(f.readline())
+            except (json.JSONDecodeError, ValueError):
+                return None
+            if isinstance(row, dict) and row.get("type") == "user":
+                head = row
+                break
+        if head is None:
             return None
         prompt = first_text((head.get("message") or {}).get("content"))
         m_run = RUN_RE.search(prompt.replace("\\\\", "\\"))
@@ -185,6 +194,16 @@ def selftest():
                     usage, cache_read_input_tokens=2000, iterations=[usage, usage])}}])
         rv = report([os.path.join(td, "proj")], match=["HER-2"])["phase_dispatches"][0]
         assert rv["api_calls"] == 2 and rv["output"] == 40, rv
+        # a leading metadata record does not hide the phase prompt
+        owned = os.path.join(sub, "agent-owned.jsonl")
+        with open(owned, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(l) + "\n" for l in [
+                {"type": "session-owner", "sessionId": "s"},
+                {"type": "user", "message": {"content":
+                    "Read and follow `x/prompts/review-phase.md`. Run dir: "
+                    "`.claude/wf/runs/HER-9`."}}])
+        assert scan_transcript(owned)["run"].endswith("HER-9")
+        os.remove(owned)
         assert rv["cache_read"] == 3000 and rv["peak_ctx"] == 1125, rv
         # non-wf transcript is ignored
         with open(os.path.join(sub, "agent-a2.jsonl"), "w", encoding="utf-8") as f:

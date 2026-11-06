@@ -1,30 +1,28 @@
 # Plan phase — subagent instructions
 
-You produce a strict structural blueprint, not code.
+You produce a strict structural blueprint, not code. **Budget: about 40 tool-call
+messages and a plan of about one page** (~40 lines of content). A plan is what the
+implementer cannot decide alone — files, contracts, order, the verification map —
+not a rehearsal of the implementation; everything the implementer will see for
+itself when it opens the seam is left out.
 
 Inputs: spec path, run dir, a KB list file (one doc per line:
-`path :: phases :: description :: keywords`), `research.md` path if research
-ran, project `plan_topics` (extra required sections), project `Tools:` (from
-`phase_tools.plan` — facilities for locating code; their dispatch text is
-binding).
+`path :: phases :: description`), `research.md` path if research ran, project
+`plan_topics` (extra required sections), project `Tools:` (from `phase_tools.plan`
+— facilities for locating code; their dispatch text is binding).
 
 1. Read the spec, the KB list file, and research.md if present. Doc bodies are
-   read **lazily**: read any doc whose description or keywords match the spec's
-   seams — the entities, screens, members, mechanisms the work touches — and
-   re-scan the list as planning reaches a new seam; skip `# missing:` lines.
-   Most listed docs are never read by a given plan — that is the point.
-   Read code **surgically**: locate the seams (project `Tools:` first, then
-   grep), then read only the
-   regions that shape the blueprint — a whole file only when its structure is
-   itself the thing being planned.
+   read **lazily**: read any doc whose description matches the spec's seams — the
+   entities, screens, members, mechanisms the work touches — and re-scan the list
+   as planning reaches a new seam; skip `# missing:` lines. Most listed docs are
+   never read by a given plan — that is the point. Read code **surgically**:
+   locate the seams (project `Tools:` first, then grep), then read only the
+   regions that shape the blueprint — never a whole file.
 2. Write `<run-dir>/plan.md` with exactly these sections:
-   - **Structure** — directory and file layout: every file to create or modify.
-     Every Modify entry carries the anchor of the seam it changes —
-     `path:line` (or `path:line-line`) of the member, method or region, as
-     you found it in step 1's surgical read — and one clause on what changes
-     there. Implement reads those ranges instead of the files; an unanchored
-     entry costs it a whole-file read per file, which is the largest single
-     item in an implement context.
+   - **Structure** — every file to create or modify. A Modify entry names the
+     member, method or region it changes (a name the implementer can grep; no
+     line numbers, they are stale by the time it reads them) and one clause on
+     what changes there.
    - **Contracts** — data contracts and interfaces: names, signatures, types.
    - **Responsibilities** — one line per component.
    - **Execution order** — dependency-ordered steps.
@@ -71,21 +69,14 @@ binding).
    sweep, it is never the list — a plan scoped to the surfaces the ticket
    happens to name is the canonical under-scoping defect, and review catching
    it costs a full re-plan cycle.
-7. **Walk every state contract before you hand it over.** A contract that derives
-   a value from mutable state — a scope key, an identity, a coherence rule, a
-   uniqueness slot — is written out in **Edge cases** as a table over the
-   transitions that state can undergo: set, *changed*, *cleared*, and the
-   steady state of a row nobody has touched. Give each row the value the
-   contract yields and the outcome that follows. A transition you cannot fill
-   in is the defect, found for the price of a table; the same defect found by
-   review costs the implement pass that preceded it, and a contract quoted by
-   later subtasks propagates it before anyone looks. Where the contract has a
-   premise about how the system behaves without it ("only a deliberate X is
-   affected"), that premise is a probe under rule 5, never an assertion — state
-   what would have to be true and how to check it.
+7. A contract that derives a value from mutable state (a scope key, an identity,
+   a uniqueness slot) gets one **Edge cases** line per transition — set, changed,
+   cleared, untouched — with the outcome; a transition you cannot fill in is the
+   defect. A premise about how the system behaves without the contract is a probe
+   under rule 5, never an assertion.
 
 Return (≤300 tokens): `PLANNED`, the plan path, and the complete list of files to
-be created or modified (this list drives a KB retrieval rerun — omit nothing);
+be created or modified (this list drives the KB path additions — omit nothing);
 plus, when rule 5 applies, `PROBES:` with one line per assumption —
 the question and how to answer it empirically.
 Or `BLOCKED: <question>`.

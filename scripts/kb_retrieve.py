@@ -75,6 +75,13 @@ def glob_to_re(pat):
     return re.compile("".join(out) + r"\Z")
 
 
+def is_broad(meta):
+    """`broad: true` -- the doc's path globs cover too much of the repo to be a
+    signal, so it never fires by path. The parser yields the scalar as a string."""
+    v = meta.get("broad")
+    return isinstance(v, str) and v.strip().lower() == "true"
+
+
 def score(meta, task_text, paths):
     """Returns (score, path_hit). path_hit rides into the output so a
     description-level second filter knows which docs matched on the task's own
@@ -95,7 +102,7 @@ def score(meta, task_text, paths):
     # A path-trigger hit means the task touches the doc's own files -- a stronger
     # signal than one keyword in prose, so it must not lose a top-n tie to one.
     path_hit = False
-    for pat in trig.get("paths") or []:
+    for pat in [] if is_broad(meta) else trig.get("paths") or []:
         rx = glob_to_re(pat)
         if any(rx.match(norm(p)) for p in paths):
             s += 2
@@ -205,7 +212,7 @@ def index(kb_dir, paths, phase=None, restrict_to=None, with_keywords=False, excl
             continue
         trig = meta.get("triggers") or {}
         hit = False
-        if isinstance(trig, dict) and paths:
+        if isinstance(trig, dict) and paths and not is_broad(meta):
             for pat in trig.get("paths") or []:
                 rx = glob_to_re(pat)
                 if any(rx.match(norm(p)) for p in paths):
@@ -429,6 +436,19 @@ def selftest():
         assert auth_line.endswith("[PATH-HIT]")
         ro_line = next(l for l in lines if "reviewonly.md" in l)
         assert ro_line.endswith(" :: zzphase"), ro_line
+
+        # broad: true -- listed, never path-hit, never path-scored
+        with open(os.path.join(td, "failure-modes", "broadone.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: broadone\ndescription: Broad doc\ntriggers:\n"
+                    "  paths: [\"src/auth/**\"]\nbroad: true\n---\nBody.\n")
+        lines = index(td, ["src/auth/session.ts"])
+        b_line = next(l for l in lines if "broadone.md" in l)
+        assert "[PATH-HIT]" not in b_line and "Broad doc" in b_line, b_line
+        assert retrieve(td, "nothing", ["src/auth/session.ts"])["docs"] != [] and not any(
+            d["path"].endswith("broadone.md")
+            for d in retrieve(td, "nothing", ["src/auth/session.ts"])["docs"])
+        assert is_broad({"broad": "true"}) and not is_broad({"broad": "false"}) \
+            and not is_broad({})
 
         # harvest_paths: repo-relative only, and only paths that exist on disk
         cwd = os.getcwd()
