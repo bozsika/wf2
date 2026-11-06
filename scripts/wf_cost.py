@@ -53,6 +53,40 @@ def first_text(content):
 HEAD_SCAN_LINES = 10
 
 
+def fold_usage(rec, reqs):
+    """Sum one usage per API request into rec."""
+    ctx_keys = ("input_tokens", "cache_creation_input_tokens",
+                "cache_read_input_tokens", "output_tokens")
+    for u in reqs.values():
+        rec["api_calls"] += 1
+        rec["output"] += u.get("output_tokens", 0)
+        rec["cache_write"] += u.get("cache_creation_input_tokens", 0)
+        rec["cache_read"] += u.get("cache_read_input_tokens", 0)
+        # A server-tool (advisor) request sums its iterations; the context is the
+        # largest single one.
+        rec["peak_ctx"] = max([rec["peak_ctx"]] + [
+            sum(it.get(k, 0) for k in ctx_keys) for it in (u.get("iterations") or [u])])
+
+
+def session_usage(path):
+    """Usage of one session transcript, however it was launched."""
+    rec = {"api_calls": 0, "output": 0, "cache_write": 0, "cache_read": 0, "peak_ctx": 0}
+    reqs = {}
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("type") != "assistant":
+                continue
+            msg = row.get("message") or {}
+            if msg.get("usage"):
+                reqs[row.get("requestId") or msg.get("id") or n] = msg["usage"]
+    fold_usage(rec, reqs)
+    return rec
+
+
 def scan_transcript(path):
     """One subagent transcript -> phase-dispatch record, or None if not a wf phase."""
     with open(path, encoding="utf-8") as f:
@@ -100,17 +134,7 @@ def scan_transcript(path):
             u = msg.get("usage") if row.get("type") == "assistant" else None
             if u:
                 reqs[row.get("requestId") or msg.get("id") or n] = u
-    ctx_keys = ("input_tokens", "cache_creation_input_tokens",
-                "cache_read_input_tokens", "output_tokens")
-    for u in reqs.values():
-        rec["api_calls"] += 1
-        rec["output"] += u.get("output_tokens", 0)
-        rec["cache_write"] += u.get("cache_creation_input_tokens", 0)
-        rec["cache_read"] += u.get("cache_read_input_tokens", 0)
-        # A server-tool (advisor) request sums its iterations; the context is the
-        # largest single one.
-        rec["peak_ctx"] = max([rec["peak_ctx"]] + [
-            sum(it.get(k, 0) for k in ctx_keys) for it in (u.get("iterations") or [u])])
+    fold_usage(rec, reqs)
     rec["active_s"] = round(rec["active_s"])
     meta = path[:-len(".jsonl")] + ".meta.json"
     if os.path.exists(meta):

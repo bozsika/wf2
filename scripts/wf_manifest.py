@@ -726,7 +726,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_setup)
     add("archive", cmd_archive, ("--archive-dir", {"required": True}))
     add("set-status", cmd_set_status,
-        ("--status", {"required": True, "choices": ["running", "done", "skipped", "waiting_user"]}),
+        ("--status", {"required": True, "choices": ["running", "done", "skipped", "waiting_user", "capped"]}),
         ("--question", {}), ("--context", {}),
         ("--kind", {"choices": ["escalation", "verification"]}))
     add("add-escalation", cmd_add_escalation,

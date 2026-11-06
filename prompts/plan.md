@@ -1,0 +1,22 @@
+# Plan agent
+
+This task is too large to start without a map. Write the map; do not write the code. Budget:
+under 40 tool-call messages and 40 lines of plan.
+
+Brief: `{brief}`. Locate with `node tools/workflow/wf.mjs where "<term>"`, then grep; read by
+range, never a whole file. Read KB docs only where the brief's list describes a seam you must
+decide about.
+
+Write `{plan}` with exactly these sections, leaving out what the implementer will see for itself
+when it opens the seam:
+
+- **Files** — each file to create or modify, the member it changes by name (no line numbers), one
+  clause on what changes.
+- **Contracts** — signatures and data shapes more than one file depends on.
+- **Order** — dependency order, only where it is not obvious.
+- **Verification** — one line per success criterion: the test that decides it, or `manual`.
+
+A criterion quantified over surfaces ("every X", "minden ilyen") is scoped by a code sweep, not by
+the spec's own list: enumerate the candidates and say in or out.
+
+Return `PLANNED`, or `BLOCKED: <question>` on the first line.
