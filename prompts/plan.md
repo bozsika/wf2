@@ -10,7 +10,7 @@ decide about.
 Write `{plan}` with exactly these sections, leaving out what the implementer will see for itself
 when it opens the seam:
 
-- **Files** — each file to create or modify, the member it changes by name (no line numbers), one
+- **Files** — each file to create or modify by repo-relative path, the member it changes by name (no line numbers), one
   clause on what changes.
 - **Contracts** — signatures and data shapes more than one file depends on.
 - **Order** — dependency order, only where it is not obvious.

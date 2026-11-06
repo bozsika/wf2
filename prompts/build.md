@@ -33,7 +33,7 @@ Return exactly this shape, nothing around it:
 ```
 DONE
 subject: <one-line commit subject, imperative, English, under 60 chars, no ticket id>
-<at most 10 lines: what changed and why>
+<at most 10 lines, the commit body: what changed and why, in impersonal prose. No "I", no test results, no run narration>
 tests:
 - <criterion> -> <test that goes red on revert>
 gaps:

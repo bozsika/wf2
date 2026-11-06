@@ -52,6 +52,18 @@ def is_long(path, cwd):
     return line_count(path if os.path.isabs(path) else os.path.join(cwd or ".", path)) > LONG_FILE_LINES
 
 
+def must_range(path, cwd, env):
+    """A long file must be read by range, except the two docs the driver hands an agent to read
+    whole: the run's brief and plan. The spec, a sibling in the run dir, stays ranged."""
+    path = path.strip("'\"")
+    full = os.path.abspath(path if os.path.isabs(path) else os.path.join(cwd or ".", path))
+    run = env.get("WF2_RUN")
+    if run and os.path.basename(full) in ("brief.md", "plan.md") and \
+            os.path.normcase(os.path.dirname(full)) == os.path.normcase(os.path.abspath(run)):
+        return False
+    return is_long(path, cwd)
+
+
 def rounds_done(transcript, agent_id):
     """Completed API rounds that used a tool, for one agent. The current round's assistant row
     is not in the transcript yet at PreToolUse, and every tool of one batch sees the same
@@ -86,7 +98,7 @@ def denial(hook, env):
     if tool == "Read":
         fp = ti.get("file_path") or ""
         limit = ti.get("limit")
-        if (limit is None or limit > MAX_READ_LIMIT) and is_long(fp, cwd):
+        if (limit is None or limit > MAX_READ_LIMIT) and must_range(fp, cwd, env):
             return "%s is over %d lines: read by range, limit %d at most" % (fp, LONG_FILE_LINES, MAX_READ_LIMIT)
     elif tool in ("Bash", "PowerShell"):
         cmd = ti.get("command") or ""
@@ -95,7 +107,7 @@ def denial(hook, env):
                 return reason
         for pattern in WHOLE_FILE:
             m = pattern.search(cmd)
-            if m and is_long(m.group("f"), cwd):
+            if m and must_range(m.group("f"), cwd, env):
                 return "%s is over %d lines: read by range" % (m.group("f"), LONG_FILE_LINES)
     elif tool == "Write":
         fp = ti.get("file_path") or ""
@@ -181,13 +193,25 @@ def selftest():
         assert denial(call("PowerShell", command="dotnet test x --filter y"), env)
         assert denial(call("Bash", command="node tools/workflow/wf.mjs test-scoped"), env)
         assert denial(call("Bash", command="python x/wf_verify.py --detach"), env)
-        assert not denial(call("Bash", command="python x/wf2.py test --changed"), env)
+        assert not denial(call("Bash", command="python x/wf2.py test --class X"), env)
         assert denial(call("Bash", command="cat %s" % long_file.replace("\\", "/")), env)
         assert not denial(call("Bash", command="cat %s" % short_file.replace("\\", "/")), env)
         assert denial(call("PowerShell", command="Get-Content %s" % long_file), env)
         assert not denial(call("PowerShell", command="Get-Content %s -TotalCount 5" % long_file), env)
         assert denial(call("Write", file_path=short_file, content="x"), env)
         assert not denial(call("Write", file_path=os.path.join(td, "new.cs"), content="x"), env)
+
+        for name in ("brief.md", "plan.md", "spec.md"):
+            with open(os.path.join(td, name), "w", encoding="utf-8") as f:
+                f.write("x\n" * 400)
+        assert not denial(call("Read", file_path=os.path.join(td, "brief.md")), env)
+        assert not denial(call("Read", file_path="plan.md"), env)
+        assert not denial(call("Bash", command="cat brief.md"), env)
+        assert denial(call("Read", file_path=os.path.join(td, "spec.md")), env), "the spec stays ranged"
+        os.makedirs(os.path.join(td, "other"))
+        with open(os.path.join(td, "other", "brief.md"), "w", encoding="utf-8") as f:
+            f.write("x\n" * 400)
+        assert denial(call("Read", file_path=os.path.join(td, "other", "brief.md")), env), "only this run's"
 
         os.makedirs(os.path.join(td, "tests"))
         fence = dict(env, WF2_ROLE="review", WF2_EDIT_ONLY=r"^tests/")

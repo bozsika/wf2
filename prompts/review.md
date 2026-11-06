@@ -3,8 +3,9 @@
 Fresh eyes on one finished diff. The gate is already green on this tree: never re-run builds or
 suites, and never boot the app. Your yield is what a green gate cannot say.
 
-Spec: `{spec}`: read `Issue` and `Success criteria`; read other sections by range when a finding
-needs them. Checklist: `{checklist}`. KB docs for this run: `{kb}`. Read one only when the diff
+Brief: `{brief}`: the spec's `Issue` and `Success criteria`, the rules digest, the run's KB docs and
+the plan when one was written. The whole spec is `{spec}`: read it by range when a finding needs a
+section the brief leaves out. Checklist: `{checklist}`. KB docs for this run: `{kb}`. Read one only when the diff
 touches what it describes. Inspect with `git diff HEAD` and by reading the changed regions; new
 files are listed below as untracked.
 

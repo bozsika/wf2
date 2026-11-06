@@ -145,8 +145,8 @@ def cmd_setup(a):
 
 
 def cmd_archive(a):
-    """Move the run's written record (*.md + manifest.json at every depth) to
-    <archive-dir>/<slug>/, then delete the rest -- probe output and logs are
+    """Move the run's written record (*.md, findings-*.json + manifest.json at every
+    depth) to <archive-dir>/<slug>/, then delete the rest -- probe output and logs are
     regenerable. Only a done run: skipped and waiting_user must stay where
     /wf:resume looks for them."""
     m = load(a.run_dir)
@@ -159,7 +159,7 @@ def cmd_archive(a):
         dest = os.path.join(a.archive_dir, "%s-run%d" % (slug, n))
     for root, _dirs, files in os.walk(a.run_dir):
         for name in files:
-            if name.endswith(".md") or name == MANIFEST:
+            if name.endswith(".md") or name == MANIFEST or re.fullmatch(r"findings-\d+\.json", name):
                 src = os.path.join(root, name)
                 out = os.path.join(dest, os.path.relpath(src, a.run_dir))
                 os.makedirs(os.path.dirname(out), exist_ok=True)

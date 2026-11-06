@@ -5,6 +5,15 @@ argument-hint: <run-id>
 
 # /wf:resume
 
+**A wf2 run** (`.claude/wf/runs/$ARGUMENTS/state.json` exists): run this as one Bash call with
+`run_in_background: true`, relay the driver's report when it ends, and ignore the rest of this file:
+
+```
+python "${CLAUDE_PLUGIN_ROOT}/scripts/wf2.py" resume ".claude/wf/runs/$ARGUMENTS"
+```
+
+Any other run:
+
 **First action**: read `${CLAUDE_PLUGIN_ROOT}/commands/task.md` (and
 `${CLAUDE_PLUGIN_ROOT}/commands/epic.md` for epic runs) — they define the
 pipeline you are resuming, the `SCRIPTS`/`PROMPTS`/`MF` shorthand, and the

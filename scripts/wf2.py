@@ -3,7 +3,8 @@
 
   wf2.py run <spec> [--tier simple|task|large] [--no-review] [--no-commit] [--no-ticket]
   wf2.py resume <run-dir>      continue a capped or stopped run from its recorded step
-  wf2.py test [--class C]...   an agent's inner loop: build under build.lock, run its tests
+  wf2.py test [--class C]...   an agent's inner loop: build under build.lock, run the tree's
+                               changed test classes and the named ones
   wf2.py gate [--changed f]... [--class C]...   the proportional gate
   wf2.py sweep                 the full regression sweep, smoke first
   wf2.py writeback             turn the collected lessons into KB docs
@@ -38,6 +39,7 @@ import wf2_hooks  # noqa: E402
 CONFIG = ".claude/wf/config.json"
 LESSONS = ".claude/wf/lessons.jsonl"
 TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash", "PowerShell", "LSP", "Agent"]
+BUILD_CMD = re.compile(r"\bdotnet\s+build\b")
 STRIP_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_AGENT_SDK_VERSION", "ANTHROPIC_API_KEY")
 DEFAULTS = {
     "claude_cmd": None,
@@ -58,7 +60,7 @@ DEFAULTS = {
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
     "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
-             "teardown": [], "sweep": []},
+             "teardown": [], "sweep": [], "class_check": None},
     "test": {"build": None, "run": None},
     "ticket": {"transition": None, "comment_instruction": None},
     "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
@@ -343,8 +345,8 @@ def commit_subject(prefix, subject, limit=72):
 
 # ---------------------------------------------------------------- gate
 def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive=False):
-    """The gate's commands in order: path-triggered ones first (the host boots slowly right after
-    a sharded run), then checks, build, tests."""
+    """The gate's commands in order: checks, build, path-triggered ones (the host boots slowly right
+    after a sharded run, so before the tests), drive, tests."""
     g = cfg["gate"]
     steps = [("check", c) for c in g["always"]]
     if g["build"]:
@@ -435,9 +437,20 @@ def file_hashes(paths):
     return out
 
 
+def untracked_lines(paths):
+    """{path: line count} of the paths git does not track yet; `git diff HEAD` is blind to them."""
+    r = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "--"] + paths,
+                       capture_output=True, text=True, encoding="utf-8")
+    out = {}
+    for p in filter(None, r.stdout.split("\0")):
+        with open(p, "rb") as f:
+            out[p] = f.read().count(b"\n")
+    return out
+
+
 def diff_lines(paths):
     r = subprocess.run(["git", "diff", "HEAD", "--numstat", "--"] + paths, capture_output=True, text=True)
-    total = 0
+    total = sum(untracked_lines(paths).values())
     for ln in r.stdout.splitlines():
         a, d, _ = ln.split("\t", 2)
         total += (int(a) if a.isdigit() else 0) + (int(d) if d.isdigit() else 0)
@@ -445,7 +458,9 @@ def diff_lines(paths):
 
 
 def diffstat(paths):
-    return subprocess.run(["git", "diff", "HEAD", "--stat", "--"] + paths, capture_output=True, text=True).stdout or "\n".join(paths)
+    stat = subprocess.run(["git", "diff", "HEAD", "--stat", "--"] + paths, capture_output=True, text=True).stdout
+    new = "".join(" %s | %d lines, new\n" % kv for kv in untracked_lines(paths).items())
+    return (stat + new) or "\n".join(paths)
 
 
 def test_command():
@@ -480,11 +495,12 @@ def setup(cfg, a):
     return run_dir, st
 
 
-def _capture(fn, args):
+def _capture(fn, args, *call):
+    """stdout of fn(args), or of fn(*call) when args is None."""
     import io
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        fn(args)
+        fn(*call) if args is None else fn(args)
     return buf.getvalue()
 
 
@@ -501,14 +517,30 @@ def write_kb_table(cfg, run_dir):
         json.dump(rows, f, ensure_ascii=False)
 
 
+def brief_doc_lines(listing):
+    """Index lines as brief entries; a failure mode owning a file this run names is read in full."""
+    lines = []
+    for ln in listing.splitlines():
+        parts = ln.split(" :: ")
+        if len(parts) >= 3:
+            hit = "[PATH-HIT]" in ln
+            desc = parts[2].replace("[PATH-HIT]", "").strip()
+            lines.append("- `%s` — %s%s" % (parts[0].strip(), desc, " **read in full**" if hit and "failure-modes" in parts[0] else ""))
+    return lines
+
+
 def step_retrieve(cfg, run_dir, st):
-    """The one retrieval of the run: selection by judgement, its list appended to the brief."""
+    """The one retrieval of the run: selection by judgement, its list appended to the brief. The
+    index rides in the prompt: as a file it takes several range reads past the Read token cap. It is
+    scoped to implement because the build agent, not a plan phase, is who the selection serves."""
     mf("phase-start", "--run-dir", run_dir, "--phase", "retrieve", "--agent", "retrieve")
-    index = ('python "%s" --index --kb-dir "%s" --task-file "%s/brief.md" --phase plan'
-             % (os.path.join(SCRIPTS, "kb_retrieve.py").replace("\\", "/"), cfg["kb_dir"], run_dir))
-    prompt = ("Read and follow `%s/retrieve-phase.md`. KB dir: `%s`. Run dir: `%s`. Task file: `%s/brief.md`. "
-              "Index script: %s" % (PROMPTS.replace("\\", "/"), cfg["kb_dir"], run_dir, run_dir, index))
-    res = run_agent(cfg, run_dir, "retrieve", prompt, phase="retrieve")
+    spec = "%s/spec.md" % run_dir
+    index = _capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--task-file", spec, "--phase", "implement"])
+    with open(os.path.join(run_dir, "brief.md"), encoding="utf-8") as f:
+        task = f.read()
+    res = run_agent(cfg, run_dir, "retrieve", prompt_text("retrieve.md", task=task, index=index), phase="retrieve")
+    with open(os.path.join(run_dir, "kb-selection.md"), "w", encoding="utf-8") as f:
+        f.write(res["result"] or "")
     docs = re.findall(r"^\s*[-*]?\s*`?([^\s`]+\.md)`?\s*$", res["result"], re.M)
     coverage = "matched" if docs else "none"
     if docs:
@@ -516,13 +548,7 @@ def step_retrieve(cfg, run_dir, st):
     mf("phase-end", "--run-dir", run_dir, "--phase", "retrieve", "--status", "pass")
     lines = []
     if docs:
-        listing = _capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--restrict-to", *docs])
-        for ln in listing.splitlines():
-            parts = ln.split(" :: ")
-            if len(parts) >= 3:
-                hit = "[PATH-HIT]" in ln
-                desc = parts[2].replace("[PATH-HIT]", "").strip()
-                lines.append("- `%s` — %s%s" % (parts[0].strip(), desc, " **read in full**" if hit and "failure-modes" in parts[0] else ""))
+        lines = brief_doc_lines(_capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--task-file", spec, "--restrict-to", *docs]))
     block = ["", "## This run", "",
              "Commit subject prefix the driver adds: `%s`" % (st["prefix"] or "(none)")]
     if st["gate_extra"]:
@@ -553,8 +579,14 @@ def step_plan(cfg, run_dir, st):
     mf("phase-end", "--run-dir", run_dir, "--phase", "plan", "--status", "pass", "--artifact", "plan.md")
     with open(plan, encoding="utf-8") as f:
         body = f.read()
+    # The plan is the first place the run's files are known: their owning docs join the brief.
+    listing = _capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--task-file", plan, "--phase", "implement",
+                                          "--exclude", *st.get("kb_docs", [])])
+    owning = brief_doc_lines("\n".join(ln for ln in listing.splitlines() if "[PATH-HIT]" in ln))
     with open(os.path.join(run_dir, "brief.md"), "a", encoding="utf-8") as f:
         f.write("\n## Plan\n\n" + body + "\n")
+        if owning:
+            f.write("\n## KB docs owning the planned files\n\n" + "\n".join(owning) + "\n")
     st["step"] = "build"
 
 
@@ -603,7 +635,21 @@ def gaps_need_review(st):
     return st["tier"] == "simple" and st["build"].get("return", {}).get("gaps")
 
 
+def check_gate_classes(cfg, run_dir, st):
+    """A `gate-extra:` class that does not exist is a spec problem no fix agent can solve."""
+    check = cfg["gate"]["class_check"]
+    if not (check and st["gate_extra"]):
+        return
+    log = os.path.join(run_dir, "gate-classes.log")
+    open(log, "w", encoding="utf-8").close()
+    args = " ".join("--class %s" % shlex.quote(c) for c in st["gate_extra"])
+    if wf_verify.run_cmd(check.format(args=args), log)["exit"] != 0:
+        raise Stop("capped", "the spec's gate-extra names a class the tree does not have: %s. Correct the "
+                   "spec's list or add the test, then `wf2.py resume %s`." % (log_tail(log, 3).strip()[-300:], run_dir))
+
+
 def step_gate(cfg, run_dir, st):
+    check_gate_classes(cfg, run_dir, st)
     changed = changed_files(run_dir)
     n = sum(1 for p in wf_manifest.load(run_dir)["phases"] if p["phase"] == "gate") + 1
     mf("phase-start", "--run-dir", run_dir, "--phase", "gate", "--attempt", str(n))
@@ -628,6 +674,7 @@ def step_gate(cfg, run_dir, st):
         raise Stop("capped", "the gate is still red after %d fix passes (%s); see %s. Continue with `wf2.py resume %s`."
                    % (st["fix_attempts"], result.get("failed"), result["log"], run_dir))
     st["findings_file"] = result["log"]
+    st["fix_source"] = "gate"
     st["gate_reason"] = result.get("reason")
     st["step"] = "fix"
 
@@ -655,7 +702,8 @@ def step_fix(cfg, run_dir, st):
     findings = st.get("findings_file")
     if st.get("gate_reason"):
         findings = "%s (%s)" % (findings, st["gate_reason"])
-    prompt = prompt_text("fix.md", brief="%s/brief.md" % run_dir, findings=findings, diffstat=diffstat(changed), test=test_command())
+    template = "fix-review.md" if st.get("fix_source") == "review" else "fix.md"
+    prompt = prompt_text(template, brief="%s/brief.md" % run_dir, findings=findings, diffstat=diffstat(changed), test=test_command())
     res = run_agent(cfg, run_dir, "fix", prompt, cap=cfg["caps"]["fix"], env_extra=env, phase="fix", attempt=attempt)
     ret = parse_return(res["result"])
     status = "pass" if ret["status"] == "DONE" and not res["capped"] else "fail"
@@ -670,9 +718,8 @@ def step_fix(cfg, run_dir, st):
 def review_kb_list(cfg, run_dir, st, changed):
     """The run's selected docs plus the docs owning the files the diff actually touched: phase 0
     never sees implementation-time failure modes, and the diff is where they become knowable."""
-    listing = _capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--paths", *changed])
-    hits = [ln.replace("[PATH-HIT]", "**read in full**" if "failure-modes" in ln.split(" :: ")[0] else "").strip()
-            for ln in listing.splitlines() if "[PATH-HIT]" in ln]
+    listing = _capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--phase", "review", "--paths", *changed])
+    hits = [ln.replace("[PATH-HIT]", "").strip() for ln in listing.splitlines() if "[PATH-HIT]" in ln]
     path = "%s/kb-review.md" % run_dir
     with open(path, "w", encoding="utf-8") as f:
         f.write("Selected for this run: see `## KB docs selected for this run` in `%s/brief.md`.\n\n"
@@ -691,7 +738,7 @@ def step_review(cfg, run_dir, st):
         delta = ("This is a re-review of the fix for these prior findings; check only that they are cleared and "
                  "that the fix introduced nothing new. Do not re-review the rest:\n\n%s"
                  % json.dumps(st["findings"], indent=1, ensure_ascii=False))
-    prompt = prompt_text("review.md", spec="%s/spec.md" % run_dir, checklist=cfg["review"]["checklist"] or "(none)",
+    prompt = prompt_text("review.md", brief="%s/brief.md" % run_dir, spec="%s/spec.md" % run_dir, checklist=cfg["review"]["checklist"] or "(none)",
                          kb=review_kb_list(cfg, run_dir, st, changed), summary=summary, changed="\n".join(changed), delta=delta)
     before = file_hashes(changed)
     env = {"WF2_EDIT_ONLY": cfg["review"]["edit_only"]}
@@ -734,10 +781,12 @@ def step_review(cfg, run_dir, st):
     if not crit:
         st["step"] = "close"
         return
+    # Before the stop below: `resume` hands the fix agent this round's findings, not the last round's.
+    st["findings_file"] = "%s/findings-%d.json" % (run_dir, rounds)
+    st["fix_source"] = "review"
+    st["gate_reason"] = None
     if rounds >= 2:
         raise Stop("capped", "Critical findings survive the fix-review pass; see %s/findings-%d.json. Continue with `wf2.py resume %s`." % (run_dir, rounds, run_dir))
-    st["findings_file"] = "%s/findings-%d.json" % (run_dir, rounds)
-    st["gate_reason"] = None
     st["fix_attempts"] = 0
     st["after_gate"] = "review"
     st["step"] = "fix"
@@ -756,17 +805,37 @@ def run_tests(cfg, files, log):
     return wf_verify.run_cmd(cfg["test"]["run"].format(args=args), log)["exit"]
 
 
+def manual_checks(st):
+    """What only a human can confirm, from the build agent and the review alike."""
+    ret = st["build"].get("return") or {}
+    return list(dict.fromkeys((ret.get("manual") or []) + (st.get("manual") or [])))
+
+
+def write_summary(run_dir, st):
+    """The run's account for the archive: the fields below exist nowhere else after close."""
+    ret = st["build"].get("return") or {}
+    sections = [("Tests", ret.get("tests")), ("Gaps", ret.get("gaps")), ("Manual checks", manual_checks(st)),
+                ("Tests the review wrote", st.get("tests_written"))]
+    # The summary is one paragraph wrapped over lines; the other sections are one item per line.
+    parts = ["## Summary\n\n%s\n" % "\n".join(ret.get("summary") or [])]
+    parts += ["## %s\n\n%s\n" % (title, "\n".join("- %s" % x for x in items)) for title, items in sections if items]
+    with open(os.path.join(run_dir, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(parts))
+
+
 def step_close(cfg, run_dir, st, report):
     ret = st["build"].get("return") or {}
     gaps = ret.get("gaps") or []
     if gaps:
         with open(os.path.join(run_dir, "gaps.md"), "w", encoding="utf-8") as f:
             f.write("\n".join("- %s" % g for g in gaps) + "\n")
+    write_summary(run_dir, st)
     mf("phase-start", "--run-dir", run_dir, "--phase", "close")
     if st["no_commit"]:
         mf("phase-end", "--run-dir", run_dir, "--phase", "close", "--status", "pass")
         mf("set-status", "--run-dir", run_dir, "--status", "done")
         report["commit"] = "not committed (--no-commit); the run dir stays at %s" % run_dir
+        report["tracker"] = ["no ticket action: nothing was committed"]
     else:
         changed = changed_files(run_dir)
         if not changed:
@@ -794,7 +863,7 @@ def step_close(cfg, run_dir, st, report):
         report["commit"] = subject
         report["record"] = record_path
         run_dir = record_path
-    report["tracker"] = close_ticket(cfg, run_dir, st, gaps)
+        report["tracker"] = close_ticket(cfg, run_dir, st, gaps)
     st["step"] = "done"
     return run_dir
 
@@ -807,14 +876,21 @@ def close_ticket(cfg, run_dir, st, gaps):
     t = cfg["ticket"]
     for tid in st["ids"]:
         if t["transition"]:
-            r = subprocess.run(["bash", "-c", t["transition"].format(id=tid)], capture_output=True, text=True, encoding="utf-8")
+            # Resolved through PATH: a bare "bash" on Windows finds the WSL launcher in System32 first.
+            r = subprocess.run([shutil.which("bash") or "bash", "-c", t["transition"].format(id=tid)],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
             lines.append("%s: %s" % (tid, (r.stdout.strip().splitlines() or [""])[-1][:160]) if r.returncode == 0
                          else "FAILED: %s transition: %s" % (tid, r.stderr.strip()[:200]))
     if gaps and t["comment_instruction"]:
-        os.makedirs(run_dir, exist_ok=True)
-        prompt = ("Read and follow `%s/on-end-phase.md`. Run dir: `%s`. Spec: `%s/spec.md`. Gaps: `%s/gaps.md`. Instructions:\n1. %s"
-                  % (PROMPTS.replace("\\", "/"), run_dir, run_dir, run_dir, t["comment_instruction"]))
-        res = run_agent(cfg, run_dir, "comment", prompt)
+        # run_dir is the committed archive by now: the agent's session files go to a scratch dir.
+        scratch = ".claude/wf/runs/%s.close" % os.path.basename(os.path.normpath(run_dir))
+        os.makedirs(scratch, exist_ok=True)
+        try:
+            prompt = ("Read and follow `%s/on-end-phase.md`. Run dir: `%s`. Spec: `%s/spec.md`. Gaps: `%s/gaps.md`. Instructions:\n1. %s"
+                      % (PROMPTS.replace("\\", "/"), scratch, run_dir, run_dir, t["comment_instruction"]))
+            res = run_agent(cfg, scratch, "comment", prompt)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
         lines.append((res["result"] or "FAILED: the comment agent returned nothing").strip()[:300])
     else:
         lines.append("no gaps, no comment")
@@ -841,6 +917,9 @@ def print_report(run_dir, st, report, stopped=None):
     if stopped:
         print("Stopped: %s" % stopped.why)
     print("Not delivered: %s" % ("; ".join(ret.get("gaps") or []) or "nothing"))
+    print("Manual checks: %s" % ("; ".join(manual_checks(st)) or "none"))
+    if st.get("tests_written"):
+        print("Tests the review wrote: %s" % "; ".join(st["tests_written"]))
     if report.get("commit"):
         print("Commit: %s" % report["commit"])
     print("Tracker: %s" % ("; ".join(report.get("tracker") or []) or "untouched"))
@@ -897,6 +976,7 @@ def cmd_resume(cfg, a):
         st["fix_attempts"] = 0
     if st["step"] == "review" and st["findings"]:
         st["step"] = "fix"
+        st["fix_source"] = "review"
     return drive(cfg, a.run_dir, st)
 
 
@@ -934,9 +1014,13 @@ def cmd_sweep(cfg, a):
     """Smoke first, then every test; only a green sweep moves sweep-last-green."""
     log = ".claude/wf/sweep.log"
     open(log, "w", encoding="utf-8").close()
-    with lock("sweep"):
+    with lock("sweep"), lock("gate"):
         for cmd in cfg["gate"]["sweep"]:
-            res = wf_verify.run_cmd(cmd, log)
+            if BUILD_CMD.search(cmd):
+                with lock("build"):
+                    res = wf_verify.run_cmd(cmd, log)
+            else:
+                res = wf_verify.run_cmd(cmd, log)
             if res["exit"] != 0:
                 print("wf2 sweep: red at `%s`; log %s" % (cmd, log))
                 return 1
@@ -968,6 +1052,7 @@ def cmd_writeback(cfg, a):
 FAKE_CLAUDE = r'''
 import json, os, sys
 role, prompt = os.environ["WF2_ROLE"], sys.stdin.read()
+open(os.environ["FAKE_SCRIPT"] + "." + role, "a", encoding="utf-8", errors="replace").write(prompt + "\n")
 script = json.load(open(os.environ["FAKE_SCRIPT"]))
 step = script.setdefault("calls", {}).get(role, 0)
 script["calls"][role] = step + 1
@@ -1047,7 +1132,9 @@ def selftest():
             }}
             with open(CONFIG, "w") as f:
                 json.dump(config, f)
-            os.makedirs("kb/conventions")
+            os.makedirs("kb/failure-modes")
+            with open("kb/failure-modes/impl.md", "w", encoding="utf-8") as f:
+                f.write("---\nname: impl\ndescription: Implement-only doc\nphases: [implement, review]\n---\nBody.\n")
             cfg = load_config()
 
             def run(spec_name, spec_text, script, **kw):
@@ -1060,7 +1147,7 @@ def selftest():
                 subprocess.run(["git", "commit", "-qm", "spec " + spec_name], check=True)
                 os.environ["FAKE_SCRIPT"] = os.path.abspath(".git/fake.json")
                 a = argparse.Namespace(spec=spec_name, tier=kw.get("tier", "task"), no_review=kw.get("no_review", False),
-                                       no_commit=kw.get("no_commit", False), no_ticket=True)
+                                       no_commit=kw.get("no_commit", False), no_ticket=kw.get("no_ticket", True))
                 with contextlib.redirect_stdout(sys.stderr if os.environ.get("WF2_SELFTEST_VERBOSE") else open(os.devnull, "w")):
                     return cmd_run(cfg, a)
 
@@ -1087,6 +1174,12 @@ def selftest():
             assert [p["status"] for p in m["phases"] if p["phase"] == "review"] == ["fail", "pass"]
             assert subprocess.run(["git", "status", "--porcelain", "product.txt"], capture_output=True, text=True).stdout == ""
             assert os.path.exists(LESSONS) and '"gate"' in open(LESSONS, encoding="utf-8").read()
+            assert os.path.exists("archive/HER-5/findings-1.json") and os.path.exists("archive/HER-5/summary.md")
+            assert open("archive/HER-5/summary.md", encoding="utf-8").read().startswith("## Summary\n\nDid it.\n")
+            assert not os.path.exists("archive/HER-5/state.json")
+            fix_prompts = open(".git/fake.json.fix", encoding="utf-8").read()
+            assert fix_prompts.index("came back red") < fix_prompts.index("found Critical defects"), "red gate, then review"
+            assert "Implement-only doc" in open(".git/fake.json.retrieve", encoding="utf-8").read(), "implement-scoped index"
 
             # A cap hit lands in `capped`, never closes, keeps the diff; resume finishes it.
             code = run("S2.md", "# T2\n## Issue\ni\n## Success criteria\n- c\n", {
@@ -1134,6 +1227,97 @@ def selftest():
             run_dir = [d for d in glob.glob(".claude/wf/runs/*") if os.path.isdir(d)][0]
             assert wf_manifest.load(run_dir)["status"] == "capped"
             assert open("tests/a.txt").read() == "weak\n", "the refused diff stays for inspection"
+
+            def clean():
+                shutil.rmtree(".claude/wf/runs", ignore_errors=True)
+                subprocess.run(["git", "reset", "-q", "--hard"], check=True)
+                subprocess.run(["git", "clean", "-fdq", "-e", "fake_claude.py", "-e", "kb"], check=True)
+                os.makedirs(".claude/wf/runs", exist_ok=True)
+
+            # A new test file counts in full toward the test-only review skip.
+            clean()
+            os.makedirs("tests", exist_ok=True)
+            with open("tests/new.txt", "w") as f:
+                f.write("x\n" * 50)
+            skip = merged(cfg, {"review": {"test_only_skip_lines": 40}})
+            assert needs_review(skip, {"no_review": False, "tier": "task"}, ["tests/new.txt"])
+            assert "tests/new.txt" in diffstat(["tests/new.txt"])
+            with open("tests/new.txt", "w") as f:
+                f.write("x\n")
+            assert not needs_review(skip, {"no_review": False, "tier": "task"}, ["tests/new.txt"])
+
+            # Criticals surviving the fix-review stop with that round's findings on record.
+            clean()
+            crit_block = '```json\n{"findings": [{"severity": "Critical", "file": "x", "line": 1, "claim": "c", "fix_hint": "h"}]}\n```'
+            code = run("S5.md", "# T5\n## Issue\ni\n## Success criteria\n- c\n", {
+                "retrieve": retrieve,
+                "build": [{"write": {"product.txt": "s5\n"}, "result": "DONE\nsubject: S5\nP.\n"}],
+                "review": [{"result": crit_block}],
+                "fix": [{"result": "DONE\nfixed"}],
+            }, no_commit=True)
+            run_dir = [d for d in glob.glob(".claude/wf/runs/*") if os.path.isdir(d)][0]
+            assert code == 2 and load_state(run_dir)["findings_file"].endswith("findings-2.json")
+
+            # --no-commit leaves the ticket alone; a committed gapped run moves it, and the comment
+            # agent's session files stay out of the committed archive.
+            clean()
+            config["wf2"]["ticket"] = {"transition": "echo {id} >> .git/moved", "comment_instruction": "comment"}
+            with open(CONFIG, "w") as f:
+                json.dump(config, f)
+            cfg = load_config()
+            gapped = "DONE\nsubject: S6\nP.\ngaps:\n- part | needs a user decision\nmanual:\n- look at it\n"
+            clean_review = [{"result": '```json\n{"findings": [], "manual": ["drive it"], "tests_written": ["T.x: y"]}\n```'}]
+            code = run("HER-6.md", "# T6\n**Ticket:** HER-6\n## Issue\ni\n## Success criteria\n- c\n", {
+                "retrieve": retrieve, "build": [{"write": {"product.txt": "s6\n"}, "result": gapped}],
+                "review": clean_review, "comment": [{"result": "commented"}],
+            }, no_commit=True, no_ticket=False)
+            assert code == 0 and not os.path.exists(".git/moved"), "no commit, no transition"
+            clean()
+            with open(".git/fake.json", "w") as f:
+                json.dump({"retrieve": retrieve, "build": [{"write": {"product.txt": "s7\n"}, "result": gapped}],
+                           "review": clean_review, "comment": [{"result": "commented"}]}, f)
+            status_before = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout
+            buf = _capture(cmd_run, None, cfg, argparse.Namespace(spec="HER-6.md", tier="task", no_review=False, no_commit=False, no_ticket=False))
+            assert open(".git/moved").read().split() == ["HER-6"]
+            assert "Manual checks: look at it; drive it" in buf and "T.x: y" in buf, buf
+            status = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout
+            assert status == status_before, "the comment agent left the tree dirty: " + status
+            assert not glob.glob(".claude/wf/runs/*.close")
+
+            # A gate-extra class the tree lacks stops the run instead of feeding a fix agent.
+            clean()
+            config["wf2"]["gate"]["class_check"] = "! echo {args} | grep -q Missing"
+            with open(CONFIG, "w") as f:
+                json.dump(config, f)
+            cfg = load_config()
+            fixes_before = open(".git/fake.json.fix", encoding="utf-8").read()
+            code = run("S8.md", "# T8\ngate-extra: Missing\n## Issue\ni\n## Success criteria\n- c\n", {
+                "retrieve": retrieve, "build": [{"write": {"product.txt": "s8\n"}, "result": "DONE\nsubject: S8\nP.\n"}],
+            }, no_commit=True)
+            run_dir = [d for d in glob.glob(".claude/wf/runs/*") if os.path.isdir(d)][0]
+            assert code == 2 and wf_manifest.load(run_dir)["status"] == "capped"
+            assert open(".git/fake.json.fix", encoding="utf-8").read() == fixes_before, "no fix agent"
+            assert not [p for p in wf_manifest.load(run_dir)["phases"] if p["phase"] == "gate"], "stopped before the gate"
+
+            # The sweep builds under build.lock and excludes gates throughout.
+            clean()
+            config["wf2"]["gate"]["sweep"] = ["dotnet build a", "echo tests"]
+            with open(CONFIG, "w") as f:
+                json.dump(config, f)
+            cfg = load_config()
+            real_run, seen = wf_verify.run_cmd, []
+
+            def spy(cmd, log):
+                seen.append((cmd, sorted(os.listdir(lock_dir()))))
+                return {"cmd": cmd, "exit": 0, "seconds": 0}
+            wf_verify.run_cmd = spy
+            try:
+                with contextlib.redirect_stdout(open(os.devnull, "w")):
+                    assert cmd_sweep(cfg, None) == 0
+            finally:
+                wf_verify.run_cmd = real_run
+            assert seen == [("dotnet build a", ["build.lock", "gate.lock", "sweep.lock"]),
+                            ("echo tests", ["gate.lock", "sweep.lock"])], seen
         finally:
             os.environ.pop("FAKE_SCRIPT", None)
             os.chdir(cwd)
@@ -1157,7 +1341,6 @@ def main(argv=None):
     p.add_argument("run_dir")
     p = sub.add_parser("test")
     p.add_argument("--class", dest="cls", action="append", default=[])
-    p.add_argument("--changed", action="store_true", help="the default: the tree's changed test files")
     p = sub.add_parser("gate")
     p.add_argument("--changed", nargs="*", default=[])
     p.add_argument("--class", dest="cls", action="append", default=[])
