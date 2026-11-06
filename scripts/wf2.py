@@ -863,7 +863,8 @@ def drive(cfg, run_dir, st):
                 run_dir = step_close(cfg, run_dir, st, report)
             else:
                 STEPS[st["step"]](cfg, run_dir, st)
-            if os.path.isdir(run_dir):
+            # After close the run dir is the committed archive: nothing more goes in it.
+            if st["step"] != "done":
                 save_state(run_dir, st)
     except Stop as stop:
         save_state(run_dir, st)
