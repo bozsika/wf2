@@ -18,6 +18,11 @@ from kb_retrieve import glob_to_re, norm
 MAX_READ_LIMIT = 400
 LONG_FILE_LINES = 300
 MAX_KB_HITS = 30
+CAPTURE_WARN_AT = 5
+CAPTURE_WARNING = ("capture #%d this session: a drive is for a spec-marked browser symptom or a UI behaviour "
+                   "no test can decide; batch the remaining probes into one spec")
+CAPTURE_CMD = re.compile(r"\bwf\.mjs\s+capture\b")
+EVIDENCE_EXT = (".png", ".jpg", ".trx", ".pdf")
 WRAP_UP = "wrap up: write your summary and return it now, in the shape your prompt asks for"
 
 RAW_COMMANDS = [
@@ -56,6 +61,8 @@ def must_range(path, cwd, env):
     """A long file must be read by range, except the two docs the driver hands an agent to read
     whole: the run's brief and plan. The spec, a sibling in the run dir, stays ranged."""
     path = path.strip("'\"")
+    if path.lower().endswith(EVIDENCE_EXT):
+        return False
     full = os.path.abspath(path if os.path.isabs(path) else os.path.join(cwd or ".", path))
     run = env.get("WF2_RUN")
     if run and os.path.basename(full) in ("brief.md", "plan.md") and \
@@ -139,10 +146,32 @@ def pre(hook, env):
                 with open(os.path.join(run, "capped-%s" % env.get("WF2_ROLE", "agent")), "w", encoding="utf-8"):
                     pass
     if not reason:
+        n = capture_count(hook, env)
+        if n == CAPTURE_WARN_AT:
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                           "additionalContext": CAPTURE_WARNING % n}}
         return None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                    "permissionDecision": "deny",
                                    "permissionDecisionReason": reason}}
+
+
+def capture_count(hook, env):
+    """Bump and return this agent's `capture` count for the session when the call is one, else 0."""
+    ti = hook.get("tool_input") or {}
+    if hook.get("tool_name") not in ("Bash", "PowerShell") or not CAPTURE_CMD.search(ti.get("command") or ""):
+        return 0
+    state = os.path.join(env["WF2_RUN"], "captures-%s-%s.json" % (hook.get("session_id") or "s", hook.get("agent_id") or "main"))
+    n = 0
+    try:
+        with open(state, encoding="utf-8") as f:
+            n = json.load(f)
+    except (OSError, ValueError):
+        pass
+    n += 1
+    with open(state, "w", encoding="utf-8") as f:
+        json.dump(n, f)
+    return n
 
 
 def post(hook, env):
@@ -199,6 +228,14 @@ def selftest():
         assert denial(call("PowerShell", command="Get-Content %s" % long_file), env)
         assert not denial(call("PowerShell", command="Get-Content %s -TotalCount 5" % long_file), env)
         assert denial(call("Write", file_path=short_file, content="x"), env)
+        for name in ("shot.png", "SHOT.JPG", "r.trx", "d.PDF"):
+            with open(os.path.join(td, name), "w", encoding="utf-8") as f:
+                f.write("x\n" * 400)
+            assert not denial(call("Read", file_path=os.path.join(td, name)), env), name
+        assert not denial(call("Bash", command="cat %s/shot.png" % td.replace("\\", "/")), env)
+        with open(os.path.join(td, "big.txt"), "w", encoding="utf-8") as f:
+            f.write("x\n" * 400)
+        assert denial(call("Read", file_path=os.path.join(td, "big.txt")), env)
         assert not denial(call("Write", file_path=os.path.join(td, "new.cs"), content="x"), env)
 
         for name in ("brief.md", "plan.md", "spec.md"):
@@ -250,6 +287,17 @@ def selftest():
         os.remove(os.path.join(td, "capped-build"))
         assert pre(dict(hook, agent_id="a1"), dict(env, WF2_SOFT_CAP="2")) is None, "per agent"
         assert not os.path.exists(os.path.join(td, "capped-build"))
+
+        cap = lambda tool="Bash", agent=None, cmd="node tools/workflow/wf.mjs capture --spec s.json": dict(
+            call(tool, command=cmd), session_id="c1", **({"agent_id": agent} if agent else {}))
+        outs = [pre(cap(), env) for _ in range(6)]
+        assert [bool(o) for o in outs] == [False] * 4 + [True, False], "warns at the 5th only"
+        warn = outs[4]["hookSpecificOutput"]
+        assert "permissionDecision" not in warn and "capture #5" in warn["additionalContext"]
+        assert pre(cap(agent="a9"), env) is None, "counted per agent"
+        assert pre(cap("PowerShell", cmd="node tools/workflow/wf.mjs test"), env) is None
+        assert all(pre(cap("PowerShell", agent="b"), env) is None for _ in range(4))
+        assert pre(cap("PowerShell", agent="b"), env), "PowerShell counts too"
 
         table = os.path.join(td, "kb.json")
         with open(table, "w", encoding="utf-8") as f:

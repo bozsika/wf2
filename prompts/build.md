@@ -22,6 +22,8 @@ leaves out: read the range a criterion needs, never the whole spec.
   reads and edits into one message.
 - **The test rule.** For every criterion and every new branch, name the test that goes red when
   the line is reverted; where it is not obvious, revert the line and run it.
+- **Browser drive.** Only for a spec-marked browser symptom or a UI behaviour no test can decide.
+  Put every probe in one drive spec and run it once; the hook warns at the fifth `capture`.
 {drive}
 - Build only what the spec requires; reuse before writing new; smallest working diff.
 - Do not commit, and do not touch the ticket. The driver does both.
