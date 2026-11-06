@@ -669,6 +669,9 @@ def step_gate(cfg, run_dir, st):
         st["step"] = st.get("after_gate") or ("review" if needs_review(cfg, st, changed) else "close")
         st["after_gate"] = None
         return
+    with open(os.path.join(run_dir, "gate-%d-tail.md" % n), "w", encoding="utf-8") as f:
+        f.write("# Gate %d failed: %s\n\n%s\n\n```\n%s```\n"
+                % (n, result.get("failed"), result.get("reason") or "", log_tail(result["log"], 60)))
     lesson("gate", os.path.basename(run_dir), "%s failed: %s" % (result.get("failed"), result.get("reason") or log_tail(result["log"], 8)[-400:]))
     if st["fix_attempts"] >= cfg["max_fix_attempts"]:
         raise Stop("capped", "the gate is still red after %d fix passes (%s); see %s. Continue with `wf2.py resume %s`."
@@ -690,7 +693,10 @@ def needs_review(cfg, st, changed):
 def step_fix(cfg, run_dir, st):
     changed = changed_files(run_dir)
     st["fix_attempts"] += 1
-    attempt = st["fix_attempts"]
+    # The manifest label counts every fix pass of the run; fix_attempts restarts per cause and only gates the cap.
+    attempt = sum(1 for p in wf_manifest.load(run_dir)["phases"] if p["phase"] == "fix") + 1
+    for x in raw_manual(st):
+        st.setdefault("manual_stale", {}).setdefault(x, attempt)
     mf("phase-start", "--run-dir", run_dir, "--phase", "fix", "--attempt", str(attempt), "--agent", "fix")
     deny = os.path.join(run_dir, "reviewer-tests.json")
     guarded = dict(st["reviewer_tests"])
@@ -771,6 +777,8 @@ def step_review(cfg, run_dir, st):
     with open(os.path.join(run_dir, "findings-%d.json" % rounds), "w", encoding="utf-8") as f:
         json.dump(dict(data, findings=findings), f, indent=2, ensure_ascii=False)
     st["manual"] = data.get("manual") or st.get("manual") or []
+    for x in data.get("manual") or []:
+        st.get("manual_stale", {}).pop(x, None)
     st["tests_written"] = st.get("tests_written", []) + (data.get("tests_written") or [])
     crit = critical(findings)
     for c in crit:
@@ -805,17 +813,47 @@ def run_tests(cfg, files, log):
     return wf_verify.run_cmd(cfg["test"]["run"].format(args=args), log)["exit"]
 
 
-def manual_checks(st):
-    """What only a human can confirm, from the build agent and the review alike."""
+def raw_manual(st):
+    """The build agent's and the review's manual lines, not yet marked stale."""
     ret = st["build"].get("return") or {}
-    return list(dict.fromkeys((ret.get("manual") or []) + (st.get("manual") or [])))
+    return [x for x in dict.fromkeys((ret.get("manual") or []) + (st.get("manual") or [])) if x not in st.get("manual_stale", {})]
 
 
-def write_summary(run_dir, st):
+def manual_checks(st):
+    """What only a human can confirm. A line made before a later fix pass is marked with that
+    pass: the fix may have changed what it observed."""
+    stale = st.get("manual_stale", {})
+    return ["before fix %d: %s" % (n, x) for x, n in stale.items()] + raw_manual(st)
+
+
+DRIVE_KEEP_BYTES = 2_000_000
+
+
+def drive_evidence(run_dir, st):
+    """Drive folders the report cites, within a size budget: (kept, dropped) names."""
+    ret = st["build"].get("return") or {}
+    text = "\n".join((ret.get("summary") or []) + (ret.get("tests") or []) + (ret.get("gaps") or [])
+                     + manual_checks(st) + (st.get("tests_written") or []))
+    kept, dropped, used = [], [], 0
+    for name in dict.fromkeys(re.findall(r"[\\/`](drive\d*)\b", text)):
+        path = os.path.join(run_dir, name)
+        if not os.path.isdir(path):
+            continue
+        size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(path) for f in fs)
+        if used + size > DRIVE_KEEP_BYTES:
+            dropped.append(name)
+        else:
+            kept.append(name)
+            used += size
+    return kept, dropped
+
+
+def write_summary(run_dir, st, dropped=()):
     """The run's account for the archive: the fields below exist nowhere else after close."""
     ret = st["build"].get("return") or {}
     sections = [("Tests", ret.get("tests")), ("Gaps", ret.get("gaps")), ("Manual checks", manual_checks(st)),
-                ("Tests the review wrote", st.get("tests_written"))]
+                ("Tests the review wrote", st.get("tests_written")),
+                ("Cited drive evidence over the archive size budget, not kept", list(dropped))]
     # The summary is one paragraph wrapped over lines; the other sections are one item per line.
     parts = ["## Summary\n\n%s\n" % "\n".join(ret.get("summary") or [])]
     parts += ["## %s\n\n%s\n" % (title, "\n".join("- %s" % x for x in items)) for title, items in sections if items]
@@ -829,7 +867,8 @@ def step_close(cfg, run_dir, st, report):
     if gaps:
         with open(os.path.join(run_dir, "gaps.md"), "w", encoding="utf-8") as f:
             f.write("\n".join("- %s" % g for g in gaps) + "\n")
-    write_summary(run_dir, st)
+    kept, dropped = drive_evidence(run_dir, st)
+    write_summary(run_dir, st, dropped)
     mf("phase-start", "--run-dir", run_dir, "--phase", "close")
     if st["no_commit"]:
         mf("phase-end", "--run-dir", run_dir, "--phase", "close", "--status", "pass")
@@ -848,7 +887,7 @@ def step_close(cfg, run_dir, st, report):
         mf("set-status", "--run-dir", run_dir, "--status", "done")
         record_path = run_dir
         if cfg["archive_dir"]:
-            out = json.loads(_capture(wf_manifest.main, ["archive", "--run-dir", run_dir, "--archive-dir", cfg["archive_dir"]]))
+            out = json.loads(_capture(wf_manifest.main, ["archive", "--run-dir", run_dir, "--archive-dir", cfg["archive_dir"], "--keep", *kept]))
             record_path = out["archived"]
         wf_tree.git("add", "--", record_path)
         message = os.path.join(record_path, "commit-message.txt")
@@ -1151,13 +1190,14 @@ def selftest():
                 with contextlib.redirect_stdout(sys.stderr if os.environ.get("WF2_SELFTEST_VERBOSE") else open(os.devnull, "w")):
                     return cmd_run(cfg, a)
 
-            done = "DONE\nsubject: Add the product\nDid it.\ntests:\n- c -> T\ngaps:\nmanual:\n"
+            done = "DONE\nsubject: Add the product\nDid it.\nShots in `.claude/wf/runs/HER-5/drive2`, not `.claude/wf/runs/HER-5/drive9`.\ntests:\n- c -> T\ngaps:\nmanual:\n- rate shows 6\n"
             retrieve = [{"result": "Coverage: none\nDocs:\n"}]
 
             # Red gate -> fix -> Critical -> fix -> gate -> clean re-review -> commit with prefix.
             code = run("HER-5.md", "# T\n**Ticket:** HER-5\n## Issue\ni\n## Success criteria\n- c\n", {
                 "retrieve": retrieve,
-                "build": [{"write": {"product.txt": "BAD\n"}, "result": done}],
+                "build": [{"write": {"product.txt": "BAD\n", ".claude/wf/runs/HER-5/drive2/a.png": "png",
+                                     ".claude/wf/runs/HER-5/drive1/b.png": "png"}, "result": done}],
                 "fix": [{"write": {"product.txt": "good\n"}, "result": "DONE\nfixed"},
                         {"write": {"product.txt": "better\n"}, "result": "DONE\nfixed more"}],
                 "review": [{"result": '```json\n{"findings": [{"severity": "Critical", "file": "product.txt", "line": 1, "claim": "c", "fix_hint": "h"}]}\n```'},
@@ -1177,6 +1217,14 @@ def selftest():
             assert os.path.exists("archive/HER-5/findings-1.json") and os.path.exists("archive/HER-5/summary.md")
             assert open("archive/HER-5/summary.md", encoding="utf-8").read().startswith("## Summary\n\nDid it.\n")
             assert not os.path.exists("archive/HER-5/state.json")
+            # Distinct fix labels, the failed gate's tail, cited drive evidence only, stale manual lines marked.
+            assert [p["attempt"] for p in m["phases"] if p["phase"] == "fix"] == [1, 2]
+            assert "Gate 1 failed" in open("archive/HER-5/gate-1-tail.md", encoding="utf-8").read()
+            assert not os.path.exists("archive/HER-5/gate-2-tail.md")
+            assert os.path.exists("archive/HER-5/drive2/a.png") and not os.path.exists("archive/HER-5/drive1")
+            assert "- before fix 1: rate shows 6" in open("archive/HER-5/summary.md", encoding="utf-8").read()
+            assert "- look" in open("archive/HER-5/summary.md", encoding="utf-8").read()
+            assert [r for r in agent_stats("archive/HER-5") if r.startswith("fix/")][1].startswith("fix/2")
             fix_prompts = open(".git/fake.json.fix", encoding="utf-8").read()
             assert fix_prompts.index("came back red") < fix_prompts.index("found Critical defects"), "red gate, then review"
             assert "Implement-only doc" in open(".git/fake.json.retrieve", encoding="utf-8").read(), "implement-scoped index"

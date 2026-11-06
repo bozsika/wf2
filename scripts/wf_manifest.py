@@ -147,7 +147,7 @@ def cmd_setup(a):
 def cmd_archive(a):
     """Move the run's written record (*.md, findings-*.json + manifest.json at every
     depth) to <archive-dir>/<slug>/, then delete the rest -- probe output and logs are
-    regenerable. Only a done run: skipped and waiting_user must stay where
+    regenerable, except the --keep paths (relative to the run dir) copied along. Only a done run: skipped and waiting_user must stay where
     /wf:resume looks for them."""
     m = load(a.run_dir)
     if m["status"] != "done":
@@ -164,6 +164,14 @@ def cmd_archive(a):
                 out = os.path.join(dest, os.path.relpath(src, a.run_dir))
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 shutil.move(src, out)
+    for rel in a.keep:
+        src = os.path.join(a.run_dir, rel)
+        out = os.path.join(dest, rel)
+        if os.path.isdir(src):
+            shutil.copytree(src, out, dirs_exist_ok=True)
+        elif os.path.isfile(src):
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            shutil.copy2(src, out)
     shutil.rmtree(a.run_dir)
     print(json.dumps({"archived": norm(dest)}))
 
@@ -671,6 +679,16 @@ def selftest():
             with contextlib.redirect_stdout(buf):
                 main(["archive", "--run-dir", rd, "--archive-dir", arch])
             assert json.loads(buf.getvalue())["archived"].endswith("HER-500-run2")
+            # --keep carries named files and dirs along
+            os.makedirs(os.path.join(rd, "drive3"))
+            with open(os.path.join(rd, "drive3", "a.png"), "w", encoding="utf-8") as f:
+                f.write("p")
+            main(["create", "--run-dir", rd, "--id", "HER-500", "--workflow", "task",
+                  "--spec", "spec.md"])
+            main(["set-status", "--run-dir", rd, "--status", "done"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["archive", "--run-dir", rd, "--archive-dir", arch, "--keep", "drive3", "gone"])
+            assert os.path.exists(os.path.join(arch, "HER-500-run3", "drive3", "a.png"))
         finally:
             os.chdir(cwd)
     print("wf_manifest selftest OK")
@@ -724,7 +742,8 @@ def main(argv=None):
     p.add_argument("--loop-limit", type=int, default=3)
     p.add_argument("--user-verify", action="store_true")
     p.set_defaults(func=cmd_setup)
-    add("archive", cmd_archive, ("--archive-dir", {"required": True}))
+    add("archive", cmd_archive, ("--archive-dir", {"required": True}),
+        ("--keep", {"nargs": "*", "default": [], "help": "run-dir-relative files or dirs to keep as well"}))
     add("set-status", cmd_set_status,
         ("--status", {"required": True, "choices": ["running", "done", "skipped", "waiting_user", "capped"]}),
         ("--question", {}), ("--context", {}),
