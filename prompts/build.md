@@ -8,8 +8,9 @@ Brief: `{brief}`. Read it first. It names the spec file and the line range of ev
 leaves out: read the range a criterion needs, never the whole spec.
 
 - **Failure modes.** Read every doc the brief marks `read in full` before editing a file it owns.
-  An extra context line `KB hit: <path> — <description>` after an edit means a doc owns that
-  file: read it before your next edit there.
+- **Unexplained error** (build failure, exception, a test red for no visible reason): grep the
+  KB for its distinctive string before debugging (`grep -rl "<phrase>" docs/ai`); failure-mode
+  docs are keyed on exactly these symptoms.
 - **Locate** with `node tools/workflow/wf.mjs where "<term>"`, then grep; read by range.
 - **Inner loop.** Only `{test}` for the tests you wrote or touched; add `--class <Name>` for any
   other class that covers your change. It builds under the shared lock, then runs them. Raw

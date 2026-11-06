@@ -667,6 +667,19 @@ def step_fix(cfg, run_dir, st):
     st["step"] = "gate"
 
 
+def review_kb_list(cfg, run_dir, st, changed):
+    """The run's selected docs plus the docs owning the files the diff actually touched: phase 0
+    never sees implementation-time failure modes, and the diff is where they become knowable."""
+    listing = _capture(kb_retrieve.main, ["--index", "--kb-dir", cfg["kb_dir"], "--paths", *changed])
+    hits = [ln.replace("[PATH-HIT]", "**read in full**" if "failure-modes" in ln.split(" :: ")[0] else "").strip()
+            for ln in listing.splitlines() if "[PATH-HIT]" in ln]
+    path = "%s/kb-review.md" % run_dir
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("Selected for this run: see `## KB docs selected for this run` in `%s/brief.md`.\n\n"
+                "Owning the changed files:\n%s\n" % (run_dir, "\n".join("- " + h for h in hits) or "(none)"))
+    return path
+
+
 def step_review(cfg, run_dir, st):
     changed = changed_files(run_dir)
     rounds = sum(1 for p in wf_manifest.load(run_dir)["phases"] if p["phase"] == "review") + 1
@@ -679,7 +692,7 @@ def step_review(cfg, run_dir, st):
                  "that the fix introduced nothing new. Do not re-review the rest:\n\n%s"
                  % json.dumps(st["findings"], indent=1, ensure_ascii=False))
     prompt = prompt_text("review.md", spec="%s/spec.md" % run_dir, checklist=cfg["review"]["checklist"] or "(none)",
-                         kb="%s/brief.md" % run_dir, summary=summary, changed="\n".join(changed), delta=delta)
+                         kb=review_kb_list(cfg, run_dir, st, changed), summary=summary, changed="\n".join(changed), delta=delta)
     before = file_hashes(changed)
     env = {"WF2_EDIT_ONLY": cfg["review"]["edit_only"]}
     cap = cfg["caps"]["review_delta"] if rounds > 1 else cfg["caps"]["review"]

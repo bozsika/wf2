@@ -3,7 +3,8 @@
 
 `pre` (PreToolUse): the range-read and raw-build denials, the role's edit fence, and the
 soft cap on rounds. `post` (PostToolUse on Edit/Write): one line per KB doc owning the edited
-path. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
+path, off unless wf2.path_triggers is set: a replay over past dispatches found 5-7 % recall at
+~34 KB per dispatch. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
 WF2_ROLE, WF2_SOFT_CAP (0 = record only), WF2_EDIT_ONLY / WF2_EDIT_DENY (regex / json file
 of forbidden paths), WF2_KB_PATHS (json from the driver)."""
 import json
