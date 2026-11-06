@@ -60,8 +60,10 @@ DEFAULTS = {
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
     "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
-             "teardown": [], "sweep": [], "class_check": None},
+             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None},
     "test": {"build": None, "run": None},
+    "test_command": "scoped",
+    "test_next": {},
     "ticket": {"transition": None, "comment_instruction": None},
     "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
     "path_triggers": True,
@@ -90,6 +92,10 @@ def load_config(path=CONFIG):
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
     out = merged(DEFAULTS, cfg.get("wf2"))
+    # `test_command` picks the runner. "scoped" (default) uses the top-level `test` and `gate` blocks;
+    # "test" overlays the `test_next` block on them, e.g. {"test_next": {"test": {...}, "gate": {...}}}.
+    if out["test_command"] == "test":
+        out = merged(out, out["test_next"])
     out["kb_dir"] = cfg.get("kb_dir", ".claude/kb")
     out["archive_dir"] = cfg.get("archive_dir")
     return out
@@ -344,9 +350,10 @@ def commit_subject(prefix, subject, limit=72):
 
 
 # ---------------------------------------------------------------- gate
-def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive=False):
+def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive=False, scoped=False):
     """The gate's commands in order: checks, build, path-triggered ones (the host boots slowly right
-    after a sharded run, so before the tests), drive, tests."""
+    after a sharded run, so before the tests), drive, tests. `scoped` swaps in gate.tests_after_fix
+    when the config has one."""
     g = cfg["gate"]
     steps = [("check", c) for c in g["always"]]
     if g["build"]:
@@ -356,14 +363,15 @@ def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive
             steps += [("boot", c) for c in rule["commands"]]
     if drive and g["drive"]:
         steps.append(("drive", g["drive"].format(run=run_dir or ".")))
-    if g["tests"]:
+    tests = (g.get("tests_after_fix") if scoped else None) or g["tests"]
+    if tests:
         args = " ".join("--changed %s" % shlex.quote(p) for p in changed)
         args += " " + " ".join("--class %s" % shlex.quote(c) for c in classes)
-        steps.append(("tests", g["tests"].format(args=args.strip())))
+        steps.append(("tests", tests.format(args=args.strip())))
     return steps
 
 
-def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_by_path=False, drive=False):
+def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_by_path=False, drive=False, scoped=False):
     """Fail-fast under gate.lock, the build under build.lock too, teardown on every path."""
     log = os.path.join(run_dir, log_name)
     open(log, "w", encoding="utf-8").close()
@@ -375,7 +383,7 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
     with lock("gate") as waited:
         wait += waited
         try:
-            for kind, cmd in gate_plan(cfg, changed, classes, run_dir, force_by_path, drive):
+            for kind, cmd in gate_plan(cfg, changed, classes, run_dir, force_by_path, drive, scoped):
                 if kind == "build":
                     with lock("build") as w:
                         wait += w
@@ -653,7 +661,10 @@ def step_gate(cfg, run_dir, st):
     changed = changed_files(run_dir)
     n = sum(1 for p in wf_manifest.load(run_dir)["phases"] if p["phase"] == "gate") + 1
     mf("phase-start", "--run-dir", run_dir, "--phase", "gate", "--attempt", str(n))
-    result = run_gate(cfg, changed, st["gate_extra"], run_dir, log_name="gate-%d.log" % n, drive=st["drive"])
+    # Only a fix pass runs the scoped selection, and never the last gate: a scoped pass queues one
+    # full gate before review or close, so no run leaves the gate on the scoped selection.
+    scoped = bool(cfg["gate"]["tests_after_fix"]) and st["fix_attempts"] > 0         and st.get("after_gate") != "close" and not st.get("full_gate")
+    result = run_gate(cfg, changed, st["gate_extra"], run_dir, log_name="gate-%d.log" % n, drive=st["drive"], scoped=scoped)
     with open(os.path.join(run_dir, "gate-%d.json" % n), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
     mf("phase-end", "--run-dir", run_dir, "--phase", "gate", "--attempt", str(n),
@@ -662,6 +673,10 @@ def step_gate(cfg, run_dir, st):
     rec = [p for p in m["phases"] if p["phase"] == "gate" and p["attempt"] == n][-1]
     rec["queue_wait_s"], rec["wall_s"] = result["queue_wait_s"], result["wall_s"]
     wf_manifest.save(run_dir, m)
+    if result["pass"] and scoped:
+        st["full_gate"] = True
+        return
+    st["full_gate"] = False
     if result["pass"]:
         st["fix_attempts"] = 0
         if gaps_need_review(st):
@@ -1139,6 +1154,20 @@ def selftest():
     assert [c for _, c in gate_plan(gcfg, ["README.md"])] == ["chk", "bld", "tst --changed README.md"]
     assert [c for _, c in gate_plan(gcfg, ["Core/DatabaseUpdate/a.cs"], ["K"])] == ["chk", "bld", "boot", "tst --changed Core/DatabaseUpdate/a.cs --class K"]
     assert "boot" in [c for _, c in gate_plan(gcfg, ["README.md"], force_by_path=True)]
+    assert gate_plan(gcfg, ["a"], scoped=True)[-1][1] == "tst --changed a", "no tests_after_fix: same command"
+    scfg = merged(gcfg, {"gate": {"tests_after_fix": "fast {args}"}})
+    assert gate_plan(scfg, ["a"], scoped=True)[-1][1] == "fast --changed a"
+    assert gate_plan(scfg, ["a"])[-1][1] == "tst --changed a"
+    with tempfile.TemporaryDirectory() as ctd:
+        cp = os.path.join(ctd, "c.json")
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump({"wf2": {"gate": {"tests": "old"}, "test_next": {"gate": {"tests": "new"}, "test": {"run": "r"}}}}, f)
+        assert load_config(cp)["gate"]["tests"] == "old" and load_config(cp)["test"]["run"] is None
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump({"wf2": {"test_command": "test", "gate": {"tests": "old", "always": ["k"]},
+                               "test_next": {"gate": {"tests": "new"}, "test": {"run": "r"}}}}, f)
+        nxt = load_config(cp)
+        assert nxt["gate"]["tests"] == "new" and nxt["gate"]["always"] == ["k"] and nxt["test"]["run"] == "r"
 
     with tempfile.TemporaryDirectory() as td:
         cwd = os.getcwd()
@@ -1346,6 +1375,37 @@ def selftest():
             assert code == 2 and wf_manifest.load(run_dir)["status"] == "capped"
             assert open(".git/fake.json.fix", encoding="utf-8").read() == fixes_before, "no fix agent"
             assert not [p for p in wf_manifest.load(run_dir)["phases"] if p["phase"] == "gate"], "stopped before the gate"
+
+            # tests_after_fix: scoped after a fix, then one full gate before review or close.
+            sel = lambda name: "echo %s >> .git/sel.log; ! grep -q BAD product.txt" % name
+            config["wf2"]["gate"].update({"tests": sel("full"), "tests_after_fix": sel("scoped"), "class_check": None})
+            with open(CONFIG, "w") as f:
+                json.dump(config, f)
+            cfg = load_config()
+            picks = lambda: open(".git/sel.log").read().split()
+            clean()
+            if os.path.exists(".git/sel.log"):
+                os.remove(".git/sel.log")
+            bad = {"write": {"product.txt": "BAD\n"}, "result": "DONE\nsubject: S9\nP.\n"}
+            assert run("S9.md", "# T9\n## Issue\ni\n## Success criteria\n- c\n", {
+                "retrieve": retrieve, "build": [bad], "fix": [{"write": {"product.txt": "ok\n"}, "result": "DONE\nf"}],
+            }, no_commit=True, no_review=True) == 0
+            assert picks() == ["full", "scoped", "full"], picks()
+            clean()
+            os.remove(".git/sel.log")
+            crit = '```json\n{"findings": [{"severity": "Critical", "file": "product.txt", "line": 1, "claim": "c", "fix_hint": "h"}]}\n```'
+            assert run("S10.md", "# T10\n## Issue\ni\n## Success criteria\n- c\n", {
+                "retrieve": retrieve, "build": [dict(bad, write={"product.txt": "ok\n"})],
+                "fix": [{"write": {"product.txt": "ok2\n"}, "result": "DONE\nf"}],
+                "review": [{"result": crit}, {"result": '```json\n{"findings": []}\n```'}],
+            }, no_commit=True) == 0
+            assert picks() == ["full", "scoped", "full"], "review fix: scoped, then full before the review: " + str(picks())
+            clean()
+            config["wf2"]["gate"].pop("tests_after_fix")
+            config["wf2"]["gate"]["tests"] = "! grep -q BAD product.txt"
+            with open(CONFIG, "w") as f:
+                json.dump(config, f)
+            cfg = load_config()
 
             # The sweep builds under build.lock and excludes gates throughout.
             clean()
