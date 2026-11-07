@@ -36,10 +36,16 @@ GIT_REFUSED = ("the driver commits and moves this branch: leave your change in t
                "reads, `git add` and restoring a path are not")
 # Verbs that never leave HEAD, the branches and the shared stash as the driver left them.
 GIT_NEVER = {"commit", "push", "pull", "rebase", "merge", "cherry-pick", "revert", "am", "switch", "update-ref",
-             "filter-branch", "replace"}
+             "filter-branch", "replace", "bisect"}
 GIT_GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 SHELLS = {"bash", "sh", "zsh", "pwsh", "powershell", "cmd"}
-COMMAND_PREFIXES = {"then", "do", "else", "if", "elif", "while", "until", "!", "{", "time", "command", "exec", "env", "sudo"}
+COMMAND_PREFIXES = {"then", "do", "else", "if", "elif", "while", "until", "!", "{", "time", "command", "exec", "env", "sudo", "try", "builtin"}
+# Commands that run the rest of their line, and the options of each that take a value.
+WRAPPERS = {"timeout": {"-s", "-k", "--signal", "--kill-after"}, "nohup": set(), "nice": {"-n", "--adjustment"}, "setsid": set(),
+            "xargs": {"-I", "-n", "-L", "-P", "-d", "-s", "-E", "-a"}}
+SHELL_COMMAND_FLAG = re.compile(r"-[a-z]*c|/[ck]|-command", re.I)
+# A refspec destination that does not move a local branch.
+FETCH_SAFE_DST = ("refs/remotes/", "refs/tags/")
 WHOLE_FILE = [
     re.compile(r"(?:^|[;&|]\s*)cat\s+(?P<f>[^\s|;&>]+)\s*(?:$|[;&|])"),
     re.compile(r"\bsed\s+-n\s+['\"]?1,\$p['\"]?\s+(?P<f>[^\s|;&>]+)"),
@@ -111,10 +117,16 @@ def rounds_done(transcript, agent_id):
 def git_moves(args):
     """Whether `git <args>` moves HEAD or a branch, or drops work from the tree."""
     verb, rest = args[0], args[1:]
+    if rest[:1] in (["--help"], ["-h"]):
+        return False
     if verb in GIT_NEVER:
         return True
     if verb == "checkout":
-        return "--" not in rest
+        if any(a in ("-b", "-B", "--orphan", "-d", "--detach", "-m", "--merge") for a in rest):
+            return True
+        if "--" in rest:
+            return not rest[rest.index("--") + 1:]
+        return not any(a in ("--ours", "--theirs", "-p", "--patch") for a in rest)
     if verb == "reset":
         return "--" not in rest or any(a in ("--hard", "--soft", "--mixed", "--merge", "--keep") for a in rest)
     if verb == "branch":
@@ -124,20 +136,52 @@ def git_moves(args):
     if verb == "worktree":
         return not rest or rest[0] != "list"
     if verb == "clean":
-        return not any(a in ("-n", "--dry-run") for a in rest)
+        return not any(a == "--dry-run" or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in rest)
+    if verb == "symbolic-ref":
+        return any(a in ("-d", "--delete") for a in rest) or len([a for a in rest if not a.startswith("-")]) > 1
+    if verb == "fetch":
+        dsts = [a.split(":", 1)[1] for a in rest if not a.startswith("-") and ":" in a]
+        return any(d and not d.startswith(FETCH_SAFE_DST) for d in dsts)
     return False
+
+
+def lex(cmd):
+    """The words of a command line, `;` and its kin as words of their own. An unbalanced quote is
+    read as if the quote characters were not there."""
+    def run(text):
+        lexer = shlex.shlex(text.replace("\r", "").replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split, lexer.commenters, lexer.escape = True, "", ""
+        return list(lexer)
+    try:
+        return run(cmd)
+    except ValueError:
+        return run(cmd.replace("'", " ").replace('"', " "))
+
+
+def unwrap(words):
+    """`words` without the leading wrapper commands (`timeout 60`, `nohup`, `xargs -n1`) and the
+    assignments and shell keywords that precede the command proper."""
+    while words:
+        name = re.split(r"[\\/]", words[0])[-1].lower()
+        if words[0] in COMMAND_PREFIXES or re.match(r"\w+=", words[0]):
+            words = words[1:]
+        elif name in WRAPPERS:
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in WRAPPERS[name] else words[1:]
+            if name == "timeout" and words:
+                words = words[1:]
+        else:
+            break
+    return words
 
 
 def refused_git(cmd):
     """The first git verb in this command line that `git_moves` refuses, or None. Reads the words the
-    shell would run, so a pattern naming `git commit` in a grep or an echo stays allowed."""
-    try:
-        lex = shlex.shlex(cmd.replace("\r", "").replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
-        lex.whitespace_split, lex.commenters, lex.escape = True, "", ""
-        tokens = list(lex)
-    except ValueError:
-        m = re.search(r"\bgit\s+(%s)\b" % "|".join(sorted(GIT_NEVER)), cmd)
-        return m.group(1) if m else None
+    shell would run, so a pattern naming `git commit` in a grep or an echo stays allowed. A guard
+    rail against an agent's mistakes, not a sandbox: a command the lexer cannot see into (`xargs`
+    fed by a pipe, `find -exec`, `iex`) passes."""
+    tokens = lex(cmd)
     segments, segment = [], []
     for tok in tokens:
         if tok and all(c in ";&|()" for c in tok):
@@ -147,20 +191,23 @@ def refused_git(cmd):
             segment.append(tok.strip("`"))
     segments.append(segment)
     for words in segments:
-        while words and (words[0] in COMMAND_PREFIXES or re.match(r"\w+=", words[0])):
-            words = words[1:]
+        words = unwrap(words)
         if not words:
             continue
         name = re.split(r"[\\/]", words[0])[-1].lower()
         name = name[:-4] if name.endswith(".exe") else name
         if name in SHELLS:
-            for w in words[1:]:
-                if " " in w and refused_git(w):
-                    return refused_git(w)
+            flag = next((i for i, w in enumerate(words) if i and SHELL_COMMAND_FLAG.fullmatch(w)), None)
+            inner = [" ".join(words[flag + 1:])] if flag else []
+            for text in inner + [w for w in words[1:] if " " in w]:
+                if refused_git(text):
+                    return refused_git(text)
         if name != "git":
             continue
         args = words[1:]
         while args and args[0].startswith("-"):
+            if args[0] == "-c" and len(args) > 1 and args[1].lower().startswith("alias."):
+                return "-c alias"
             args = args[2:] if args[0] in GIT_GLOBAL_WITH_VALUE else args[1:]
         if args and git_moves(args):
             return args[0]
@@ -303,7 +350,11 @@ def selftest():
                     "git reset --hard", "git reset --soft HEAD^", "git reset HEAD~1", "git checkout main", "git checkout -b x",
                     "git branch -f wt/a HEAD", "git cherry-pick --continue", "git rebase main", "git merge x", "git switch y",
                     "git stash", "git stash pop", "git update-ref refs/heads/a b", "git clean -fd", "git worktree add ../w",
-                    "bash -c 'git commit -m x'", "FOO=1 git commit", "C:/Git/bin/git.exe commit", "echo $(git commit -m x)", "if true; then git push; fi"):
+                    "bash -c 'git commit -m x'", "FOO=1 git commit", "C:/Git/bin/git.exe commit", "echo $(git commit -m x)", "if true; then git push; fi",
+                    "git -c alias.c=commit c", "git checkout main --", "git symbolic-ref HEAD refs/heads/x", "git symbolic-ref -d HEAD",
+                    "git fetch . HEAD:refs/heads/x", "git fetch origin main:main", "timeout 60 git commit -m x", "timeout -s KILL 5 git push",
+                    "nohup git push", "cmd /c git commit -m x", "pwsh -c git push", "bash -c 'git commit -m x", "git commit -m 'x",
+                    "git -C . reset --hard 'x", "git bisect start", "try { git commit -m x }"):
             assert denial(call("Bash", command=cmd), env), cmd
         assert denial(call("PowerShell", command="git commit -m x; echo done"), env)
         for cmd in ("git status --porcelain", "git diff HEAD", "git log -3 --oneline", "git show HEAD:a.txt", "git add a.txt",
@@ -311,7 +362,9 @@ def selftest():
                     "git checkout -- a.txt", "git reset -- a.txt", "git reset HEAD -- a.txt", "git restore a.txt", "git stash list",
                     "git worktree list", "git clean -n", "git grep commit", "git -C sub log", "git --no-pager log",
                     "grep -rn 'git commit' docs", 'echo "git push"', "rg 'git commit' .", "git log --grep=commit",
-                    "python x/wf2.py test --class X"):
+                    "python x/wf2.py test --class X", "git checkout --ours a.cs", "git checkout --theirs -- a.cs", "git checkout main -- a.cs",
+                    "git symbolic-ref HEAD", "git symbolic-ref -q --short HEAD", "git fetch origin", "git fetch origin +refs/heads/*:refs/remotes/origin/*",
+                    "git commit --help", "git clean -nd", "timeout 60 python x/wf2.py test"):
             assert not denial(call("Bash", command=cmd), env), cmd
         assert not denial(call("Bash", command=r"Get-Content C:\Repos\x.txt -TotalCount 5; git status"), env)
         for name in ("shot.png", "SHOT.JPG", "r.trx", "d.PDF"):
