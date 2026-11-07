@@ -16,7 +16,8 @@ Read both diffs by range before you touch anything: you must know what each side
   fixed-index tables, rows in shared tables: union of both sides. Tests with hard-coded counts:
   recompute from the merged tree, never take one side. Generated baselines: regenerate with the
   project's own path, never take one side. Knowledge docs: keep both lessons.
-- A red contract test is a requirement conflict: return `BLOCKED`, never change the assertion.
+- A red test is a product bug or a wrong test, in that order. Return `BLOCKED` only when the spec and
+  the product disagree.
 - A red test neither side touched: read the log first. A resource error from the shared database
   ("out of shared memory", a host that did not answer in time right after a test run) is not this
   diff: say so in your return and change nothing.

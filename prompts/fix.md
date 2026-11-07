@@ -9,10 +9,9 @@ Brief: `{brief}`. Findings: `{findings}`. Changed files so far:
 
 - A red test the task did not touch is this diff's defect until the log proves otherwise. Read
   the log range around the first failure before changing anything.
-- A test the reviewer edited is evidence: you may not edit it, and the driver refuses a diff that
-  does. Make the product meet it.
-- A red `Core.Tests.Model` contract test is a requirement conflict: return `BLOCKED: <the two
-  requirements>`, never change the assertion.
+- A red test is a product bug or a wrong test, in that order, and you decide. The only escalation
+  is that the spec and the product disagree: return `BLOCKED: <what the spec requires and what the
+  product does>`.
 - Inner loop: `{test}` with `--class <Name>` for the failing classes; raw `dotnet build`/`dotnet
   test` are refused. The driver re-runs the whole gate after you return.
 - Fix root causes, the smallest diff that does it. Do not commit.

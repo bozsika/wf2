@@ -14,7 +14,9 @@ when it opens the seam:
   clause on what changes.
 - **Contracts** — signatures and data shapes more than one file depends on.
 - **Order** — dependency order, only where it is not obvious.
-- **Verification** — one line per success criterion: the test that decides it, or `manual`.
+- **Verification** — one line per success criterion: the test that decides it as `` `Class` `` or
+  `` `Class.Method` `` in backticks (the gate reads exactly that shape), or `manual`. Criteria sharing
+  a scenario name the same test.
 
 A criterion quantified over surfaces ("every X", "minden ilyen") is scoped by a code sweep, not by
 the spec's own list: enumerate the candidates and say in or out.

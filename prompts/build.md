@@ -20,8 +20,9 @@ leaves out: read the range a criterion needs, never the whole spec.
   `dotnet build`/`dotnet test` are refused. Do not run the full suite: the driver runs the gate
   when you return, and a red gate comes back to a fix agent with its log. Batch independent
   reads and edits into one message.
-- **The test rule.** For every criterion and every new branch, name the test that goes red when
-  the line is reverted; where it is not obvious, revert the line and run it.
+- **The test rule.** A task's tests are the plan's Verification map and nothing more, or, with no
+  plan, one scenario test per criterion story. Extend an existing scenario before adding a method.
+  A branch gets no test unless a criterion names it. The brief's rules digest says where tests go.
 - **Browser drive.** Only for a spec-marked browser symptom or a UI behaviour no test can decide.
   Put every probe in one drive spec and run it once; the hook warns at the fifth `capture`.
 {drive}
@@ -38,7 +39,7 @@ DONE
 subject: <one-line commit subject, imperative, English, under 60 chars, no ticket id>
 <at most 10 lines, the commit body: what changed and why, in impersonal prose. No "I", no test results, no run narration>
 tests:
-- <criterion> -> <test that goes red on revert>
+- <criterion> -> <test that decides it>
 gaps:
 - <what the spec asked that you did not do> | <scoped out by the spec | needs a user decision | needs evidence this run cannot produce>
 manual:
