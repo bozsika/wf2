@@ -92,11 +92,21 @@ def fwd(path):
     return path.replace("\\", "/")
 
 
+DIRTY_EXEMPT = []
+
+
+def exempt_dirt(cfg):
+    """Compile `gate.dirty_exempt`: globs of paths a slot may carry dirty, for a gate that writes files
+    the project cannot ignore."""
+    DIRTY_EXEMPT[:] = [core.kb_retrieve.glob_to_re(g) for g in cfg["gate"].get("dirty_exempt") or []]
+
+
 def dirty_paths(path):
-    """The queue's halt rule: anything git reports dirties a slot, run bookkeeping excepted. A dirty
-    tree would otherwise ride into the next ticket's gate and commit."""
+    """The queue's halt rule: anything git reports dirties a slot, run bookkeeping and the configured
+    exempt globs excepted. A dirty tree would otherwise ride into the next ticket's gate and commit."""
     lines = git(path, "status", "--porcelain", "-uall").stdout.splitlines()
-    return [p for p in core.wf_tree.paths_of(lines) if not p.startswith(".claude/wf/")]
+    return [p for p in core.wf_tree.paths_of(lines)
+            if not p.startswith(".claude/wf/") and not any(rx.search(p) for rx in DIRTY_EXEMPT)]
 
 
 def worktrees(root):
@@ -134,9 +144,33 @@ def contained(root, sha, ref):
     return git(root, "merge-base", "--is-ancestor", sha, ref, check=False).returncode == 0
 
 
+RECONCILE = re.compile(r"Reconcile wave \d+ after its merge$")
+
+
+def authored(root, sha):
+    """Who wrote a commit, when, and what it says: what a cherry-pick of it carries over."""
+    return git(root, "log", "-1", "--format=%an%x00%ae%x00%at%x00%B", sha, check=False).stdout
+
+
+def made_by_driver(root, since, tip, keep):
+    """Whether every commit on `tip` above `since` is one the driver made merging: a copy of a commit
+    the batch recorded (same author, time and message), or a wave's reconcile commit. A commit a human
+    made there is neither."""
+    shas = git(root, "rev-list", since + ".." + tip, check=False).stdout.split()
+    if not shas:
+        return False
+    known = {authored(root, k) for k in keep}
+    for sha in shas:
+        subject = git(root, "log", "-1", "--format=%s", sha).stdout.strip()
+        if sha not in keep and authored(root, sha) not in known and not RECONCILE.search(subject):
+            return False
+    return True
+
+
 def unmerged_tip(slot, refs, root, keep=()):
     """A commit a move of this slot would leave on no branch: its branch tip or detached HEAD, when
-    none of `refs` contains it. `keep` and what a merge built on `merge_from` are the driver's own."""
+    none of `refs` contains it. `keep` and what a merge built on `merge_from` from `keep` are the
+    driver's own."""
     tips = []
     r = git(root, "rev-parse", "--verify", "-q", "refs/heads/" + slot["branch"], check=False)
     if r.returncode == 0:
@@ -145,7 +179,9 @@ def unmerged_tip(slot, refs, root, keep=()):
         tips.append(out(slot["path"], "rev-parse", "HEAD"))
     since = slot.get("merge_from")
     for tip in tips:
-        if tip in keep or any(contained(root, tip, ref) for ref in refs) or (since and contained(root, since, tip)):
+        if tip in keep or any(contained(root, tip, ref) for ref in refs):
+            continue
+        if since and contained(root, since, tip) and made_by_driver(root, since, tip, keep):
             continue
         return tip
     return None
@@ -468,11 +504,17 @@ class Batch:
         self.run_child(slot, sub, resume=False)
         return self.after_run(slot, sub)
 
+    def wait_slot(self, slot, sub):
+        """Wait out a process of a dead driver that still works in the slot."""
+        if core.held(slot_lock(slot)):
+            self.say("%s waits for pid %s still working in %s" % (self.label(sub), ", ".join(map(str, core.lock_pids(slot_lock(slot)))), slot["name"]))
+        with core.lock(slot_lock(slot)):
+            pass
+
     def recover_sub(self, slot, sub):
         """What a dead driver left. Waits out a run or a gate that outlived it, then picks up from the
         slot's HEAD and the run's manifest. True when the commit is ready to merge."""
-        if core.held(slot_lock(slot)):
-            self.say("%s waits for pid %s still working in %s" % (self.label(sub), ", ".join(map(str, core.lock_pids(slot_lock(slot)))), slot["name"]))
+        self.wait_slot(slot, sub)
         with core.lock(slot_lock(slot)):
             status = sub["status"]
             if status in ("merging", "fixing"):
@@ -481,10 +523,6 @@ class Batch:
                 # A merge agent the driver died under left nothing usable: it still gets its one try.
                 self.set(sub, status="built", fix_used=sub.get("fix_used") and status != "fixing")
                 return True
-        if status in ("merged", "ticket_failed"):
-            self.release(slot, sub)
-            self.close_sub(slot, sub)
-            return False
         kind, _ = self.classify(slot, sub)
         if kind in ("built", "dirty", "foreign"):
             return self.after_run(slot, sub)
@@ -505,19 +543,27 @@ class Batch:
         self.run_child(slot, sub, resume=True)
         return self.after_run(slot, sub)
 
-    def job(self, slot, sub, mode):
+    def job(self, slot, sub, mode, key):
         try:
             if mode == "start":
                 ready = self.start_run(slot, sub)
             elif mode == "recover":
                 ready = self.recover_sub(slot, sub)
+            elif mode == "ticket":
+                owned = key == slot["name"]
+                if owned:
+                    self.wait_slot(slot, sub)
+                self.release(slot, sub)
+                self.close_sub(slot, sub, retry=owned)
+                ready = False
             else:
                 ready = True
             if ready and self.b["kind"] == "queue":
                 self.integrate(slot, sub)
         except SlotRefused as e:
-            # A sub still `built` never touched the slot: preflight refuses the slot on its own again.
-            if sub["status"] != "built":
+            # A sub still `built` never touched the slot, and a ticket retry holds nothing of it:
+            # preflight refuses the slot on its own again.
+            if sub["status"] != "built" and mode != "ticket":
                 self.hold(slot, sub)
             self.halt("slot %s %s (during %s)" % (slot["name"], e.why, self.label(sub)))
         except PublishError as e:
@@ -532,22 +578,38 @@ class Batch:
             self.halt("driver error on %s: %s" % (self.label(sub), traceback.format_exc(limit=1).strip()[-300:]))
         finally:
             with self.mu:
-                self.busy.pop(slot["name"], None)
+                self.busy.pop(key, None)
                 self.active.discard(sub["n"])
             self.wake.set()
 
     def start(self, slot, sub, mode):
+        """A job for `sub` in `slot`. `busy` keys the slot, except for a ticket retry on a slot another
+        sub holds or recovers in: it works from the record already in that slot's tree and takes no
+        claim, so two jobs never run a slot."""
         with self.mu:
-            self.busy[slot["name"]] = sub["n"]
+            key = slot["name"]
+            if mode == "ticket" and (key in self.busy or slot.get("held") not in (None, sub["n"]) or self.recovering_in(slot, sub)):
+                key = "ticket-%d" % sub["n"]
+            self.busy[key] = sub["n"]
             self.active.add(sub["n"])
             if mode == "start":
                 self.set(sub, status="running", slot=slot["name"])
-            t = threading.Thread(target=self.job, args=(slot, sub, mode), daemon=True)
+            t = threading.Thread(target=self.job, args=(slot, sub, mode, key), daemon=True)
             t.start()
+
+    def recovering_in(self, slot, sub):
+        """Whether another sub recovers through this slot with an agent, a merge or a hold."""
+        return any(o is not sub and o.get("slot") == slot["name"] and self.recovers_in_slot(o) and not self.ticket_only(o) for o in self.subs)
+
+    def has_record(self, slot, sub):
+        return os.path.isdir(os.path.join(slot["path"], sub.get("record") or "-"))
+
+    def ticket_only(self, sub):
+        return self.b["kind"] == "queue" and sub["status"] in ("merged", "ticket_failed")
 
     # ------------------------------------------------------------ the slot's branch
     def known_commits(self):
-        return {s[k] for s in self.subs for k in ("commit", "merged") if s.get(k)}
+        return {s[k] for s in self.subs for k in ("commit", "merged") if s.get(k)} | {c for s in self.subs for c in s.get("past", [])}
 
     def move(self, slot, sha):
         """`move_slot`, refused when the branch holds a commit that would end up on no branch."""
@@ -733,7 +795,7 @@ class Batch:
         message = git(self.root, "log", "-1", "--format=%B", sub["commit"]).stdout.strip()
         commit = out(self.root, "commit-tree", tip + "^{tree}", "-p", base, "-m", message)
         self.say("%s takes the fix on %s" % (self.label(sub), sub["parked"]))
-        self.set(sub, commit=commit, parked_at=tip)
+        self.set(sub, commit=commit, parked_at=tip, past=sub.get("past", []) + [sub["commit"]])
 
     def merge_agent(self, slot, sub, situation, landed="HEAD"):
         """One merge agent in the slot, with the two diffs; `landed` is the tip of what else landed.
@@ -886,13 +948,20 @@ class Batch:
             if not fixed:
                 self.set(sub, status="parked", stop="%s; the merge agent did not resolve it: %s" % (why, sub.get("agent")))
                 break
-            self.set(sub, commit=fixed)
+            self.set(sub, commit=fixed, past=sub.get("past", []) + [sub["commit"]])
         self.move(slot, self.tip())
 
-    def close_sub(self, slot, sub):
+    def close_sub(self, slot, sub, retry=None):
+        """The ticket call for a merged sub, which reads the sub's record from the slot's tree. A fresh
+        merge moves the slot to the tip. A retry (`retry` is whether the job owns the slot) moves
+        nothing when the record is already there; without it, a slot the job does not own is refused
+        rather than moved."""
         lines, failed = [], False
         if sub.get("ids") and not self.b["options"].get("no_ticket"):
-            self.move(slot, self.tip())
+            if retry is None or (retry and not self.has_record(slot, sub)):
+                self.move(slot, self.tip())
+            elif not retry and not self.has_record(slot, sub):
+                raise SlotRefused(slot, "has no record of %s and is in use by another job" % self.label(sub))
             lines, failed = self.ticket(slot, sub["record"], sub["ids"], "ticket-%s.json" % sub["id"])
         self.set(sub, status="ticket_failed" if failed else "closed", tracker=lines)
         if failed:
@@ -1195,7 +1264,7 @@ class Batch:
                     self.set(sub, status="pending", stop=None, base=None)
             elif self.recovers_in_slot(sub):
                 if slot:
-                    self.start(slot, sub, "recover")
+                    self.start(slot, sub, "ticket" if self.ticket_only(sub) else "recover")
                 else:
                     self.set(sub, status="pending", base=None)
 
@@ -1385,6 +1454,7 @@ def claimed_problem(busy):
 
 def cmd_queue(cfg, a):
     sys.stdout.reconfigure(errors="replace")
+    exempt_dirt(cfg)
     root = repo_root()
     integration = integration_branch(cfg, a, root)
     slots = pick_slots(cfg, a, root)
@@ -1401,6 +1471,7 @@ def cmd_queue(cfg, a):
 
 def cmd_epic(cfg, a):
     sys.stdout.reconfigure(errors="replace")
+    exempt_dirt(cfg)
     root = repo_root()
     integration = integration_branch(cfg, a, root)
     slots = pick_slots(cfg, a, root)
@@ -1422,6 +1493,7 @@ def cmd_epic(cfg, a):
 
 def cmd_resume(cfg, a):
     sys.stdout.reconfigure(errors="replace")
+    exempt_dirt(cfg)
     root = repo_root()
     run_dir = fwd(os.path.abspath(a.run_dir))
     m = wf_manifest.load(run_dir)
@@ -1488,6 +1560,7 @@ def seeded_values(cfg, a, d, path, root):
 def cmd_slot(cfg, a):
     """Seed a worktree so a run can start in it: the files git does not carry, a database and port of
     its own, and a warm build. Everything named here comes from wf2.slots.seed."""
+    exempt_dirt(cfg)
     root = repo_root()
     path = os.path.abspath(a.path)
     d = next((x for x in cfg["slots"]["defs"] if same_path(os.path.join(root, x["path"]), path)), {})

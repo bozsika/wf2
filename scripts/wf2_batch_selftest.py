@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """`wf2.py --selftest`, the parallel half: real git worktrees in temp dirs, the real driver as a
 process, a fake `claude` and shell gates. Nothing here needs an agent, dotnet or the network."""
+import contextlib
+import io
 import json
 import os
 import re
@@ -1337,7 +1339,8 @@ def test_ticket_failed(td):
     script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b", wait=["HER-1.merged"])]}}
     repo = Repo(td, "ticketfail", script, slots=2)
     td_fwd = repo.td.replace("\\", "/")
-    repo.reconfigure(transition='if test {id} = HER-2 && ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"; touch "%s/{id}.merged"'
+    repo.reconfigure(state="echo Open", move_from="^Open$",
+                     transition='if test {id} = HER-2 && ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"; touch "%s/{id}.merged"'
                                 % (td_fwd, repo.events, td_fwd))
     repo.spec("HER-1")
     repo.spec("HER-2")
@@ -1361,7 +1364,8 @@ def test_ticket_failed(td):
     write = {"{run}/subtasks/1/spec.md": "# Part 1\n## Issue\ni\n## Success criteria\n- c\n", "{run}/graph.json": json.dumps(graph)}
     script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]}, "HER-9-s1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
     repo2 = Repo(td, "ticketfailepic", script, slots=1)
-    repo2.reconfigure(transition='if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (repo2.td.replace("\\", "/"), repo2.events))
+    repo2.reconfigure(state="echo Open", move_from="^Open$",
+                      transition='if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (repo2.td.replace("\\", "/"), repo2.events))
     write_epic_spec(repo2)
     r = repo2.driver("epic", "epic.md", "--slots", "1")
     m = repo2.manifest("HER-9")
@@ -1370,6 +1374,16 @@ def test_ticket_failed(td):
     repo2.touch("tracker-up")
     r = repo2.driver("resume", repo2.batch_dir("HER-9"))
     assert r.returncode == 0 and repo2.tickets() == ["HER-9"] and repo2.has("archive/HER-9/manifest.json"), r.stdout + r.stderr
+
+    # Without `state` there is no telling whether the failed call moved the ticket: a retry reports it.
+    repo3 = Repo(td, "ticketfailblind", {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}, slots=1)
+    repo3.reconfigure(transition='if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (repo3.td.replace("\\", "/"), repo3.events))
+    repo3.spec("HER-1")
+    r = repo3.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and "FAILED: HER-1 transition: tracker down" in r.stdout, r.stdout + r.stderr
+    repo3.touch("tracker-up")
+    r = repo3.driver("resume", repo3.batch_dir())
+    assert r.returncode == 0 and "check it by hand" in r.stdout and repo3.tickets() == [], r.stdout + r.stderr
 
 
 def test_orphan_merge_agent(td):
@@ -1543,6 +1557,163 @@ def test_settle_publishing(td):
     assert len(repo.smokes()) == 2 and repo.tickets() == ["HER-1"], "an unpublished commit is merged and gated again"
 
 
+def test_driver_commit_vs_human(td):
+    """A commit on a merge slot is the driver's own only when it copies a recorded commit or is a wave's
+    reconcile commit; a human's commit there, on the merge base or on top of the driver's, is refused."""
+    root = os.path.join(td, "owncommit")
+    os.makedirs(root)
+
+    def g(*args):
+        r = subprocess.run(("git",) + args, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                           env=dict(os.environ, GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="a@a", GIT_COMMITTER_NAME="c", GIT_COMMITTER_EMAIL="c@c"))
+        assert r.returncode == 0, (args, r.stderr)
+        return r.stdout.strip()
+
+    g("init", "-q", "-b", "main")
+    g("commit", "-q", "--allow-empty", "-m", "seed")
+    g("checkout", "-q", "-b", "run")
+    with open(os.path.join(root, "a.txt"), "w") as f:
+        f.write("a")
+    g("add", "a.txt")
+    g("commit", "-q", "-m", "[X] Add it")
+    run = g("rev-parse", "HEAD")
+    g("checkout", "-q", "main")
+    g("commit", "-q", "--allow-empty", "-m", "landed meanwhile")
+    tip = g("rev-parse", "HEAD")
+    g("branch", "slot/x", tip)
+    slot = {"branch": "slot/x", "path": os.path.join(root, "absent"), "merge_from": tip}
+    # A copy by author, time and message is what a cherry-pick leaves.
+    g("checkout", "-q", "-B", "slot/x", tip)
+    g("cherry-pick", run)
+    copy = g("rev-parse", "HEAD")
+    assert batch.unmerged_tip(slot, ["main"], root, {run}) is None, "the driver's own pick"
+    assert batch.unmerged_tip(slot, ["main"], root, set()) == copy, "nothing recorded vouches for it"
+    g("commit", "-q", "--allow-empty", "-m", "[X] Reconcile wave 2 after its merge")
+    assert batch.unmerged_tip(slot, ["main"], root, {run}) is None, "a wave's reconcile commit"
+    g("commit", "-q", "--allow-empty", "-m", "a human's work")
+    human = g("rev-parse", "HEAD")
+    assert batch.unmerged_tip(slot, ["main"], root, {run}) == human, "a human commit on top of the driver's"
+    g("checkout", "-q", "-B", "slot/x", tip)
+    g("commit", "-q", "--allow-empty", "-m", "another human's work")
+    human = g("rev-parse", "HEAD")
+    assert batch.unmerged_tip(slot, ["main"], root, {run}) == human, "a human commit on the merge base"
+
+
+def test_ticket_retry_shares_slot(td):
+    """A ticket retry for a merged sub whose slot a later, capped sub holds starts no second job on it
+    and moves nothing: the later sub keeps its hold and its diff, also through `--retry`."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]},
+              "HER-2": {"build": [{"write": {"half.txt": "half\n"}, "subtype": "error_max_turns"}, {"result": "DONE\nsubject: Half\nA.\n"}]}}
+    repo = Repo(td, "ticketshare", script, slots=1)
+    td_fwd = repo.td.replace("\\", "/")
+    repo.reconfigure(state="echo Open", move_from="^Open$",
+                     transition='if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (td_fwd, repo.events))
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    r = repo.driver("queue", "HER-1", "HER-2", "--slots", "1", "--tier", "simple", "--no-sweep")
+    m = repo.manifest()
+    assert r.returncode == 2 and repo.sub(m, "HER-1")["status"] == "ticket_failed" and repo.sub(m, "HER-2")["status"] == "stopped", r.stdout + r.stderr
+    assert m["batch"]["slots"][0]["held"] == 2 and os.path.isfile(os.path.join(repo.slot_paths[0], "half.txt"))
+    repo.touch("tracker-up")
+    r = repo.driver("resume", repo.batch_dir())
+    m = repo.manifest()
+    assert r.returncode == 2 and not m["batch"].get("halted"), r.stdout + r.stderr
+    assert repo.sub(m, "HER-1")["status"] == "closed" and repo.tickets() == ["HER-1"]
+    assert repo.sub(m, "HER-2")["status"] == "stopped" and m["batch"]["slots"][0]["held"] == 2, "the later sub keeps its hold"
+    assert os.path.isfile(os.path.join(repo.slot_paths[0], "half.txt")), "and its diff"
+    script["HER-2"]["build"].append(build({"half.txt": "whole\n"}, "Finish half"))
+    repo.write_script(script)
+    r = repo.driver("resume", repo.batch_dir(), "--retry")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.git("show", "main:half.txt") == "whole" and repo.tickets() == ["HER-1", "HER-2"]
+
+
+def test_ticket_shell(td):
+    """A ticket command that hangs is killed with its tree at the timeout; one whose backgrounded child
+    outlives it returns at once, with its output."""
+    t0 = time.time()
+    code, out, err = core.ticket_shell("sleep 60", 1)
+    assert code != 0 and "timed out" in err and time.time() - t0 < 30, (code, err, time.time() - t0)
+    t0 = time.time()
+    code, out, err = core.ticket_shell("(sleep 8 &); echo hi", 60)
+    assert code == 0 and out.strip() == "hi" and time.time() - t0 < 5, (code, out, time.time() - t0)
+
+
+def test_archive_locked(td):
+    """A file a straggler holds open does not fail the archive: the delete is retried, then the run dir
+    is left with a line saying what stayed; an agent's output is read up to its first JSON value."""
+    run = os.path.join(td, "lockedrun")
+    os.makedirs(run)
+    with open(os.path.join(run, "agent-build-1.json"), "w") as f:
+        f.write("{}")
+    real = wf_manifest.shutil.rmtree
+    calls = []
+
+    def locked(path, ignore_errors=False):
+        calls.append(path)
+        if not ignore_errors:
+            raise PermissionError("in use")
+
+    try:
+        wf_manifest.shutil.rmtree = locked
+        left = wf_manifest.remove_tree(run, tries=3, pause=0)
+    finally:
+        wf_manifest.shutil.rmtree = real
+    assert len(calls) == 4 and [os.path.basename(p) for p in left] == ["agent-build-1.json"], (calls, left)
+    flaky = []
+
+    def once(path, ignore_errors=False):
+        flaky.append(path)
+        if len(flaky) == 1:
+            raise PermissionError("in use")
+        real(path)
+
+    try:
+        wf_manifest.shutil.rmtree = once
+        assert wf_manifest.remove_tree(run, tries=3, pause=0) == [] and not os.path.exists(run)
+    finally:
+        wf_manifest.shutil.rmtree = real
+    cwd = os.getcwd()
+    os.chdir(td)
+    try:
+        run = "lockedarchive"
+        os.makedirs(run)
+        with open(os.path.join(run, "spec.md"), "w") as f:
+            f.write("s")
+        wf_manifest.main(["create", "--run-dir", run, "--id", "HER-501", "--workflow", "task", "--spec", "spec.md"])
+        wf_manifest.main(["set-status", "--run-dir", run, "--status", "done"])
+        buf = io.StringIO()
+        try:
+            wf_manifest.shutil.rmtree = locked
+            with contextlib.redirect_stdout(buf):
+                wf_manifest.main(["archive", "--run-dir", run, "--archive-dir", "arch"])
+        finally:
+            wf_manifest.shutil.rmtree = real
+        res = json.loads(buf.getvalue())
+        assert res["left"] and os.path.exists(os.path.join("arch", "lockedarchive", "manifest.json")), res
+    finally:
+        os.chdir(cwd)
+    assert core.agent_json('{"result": "DONE", "session_id": "s"}\n{"late": 1}')["result"] == "DONE"
+    assert core.agent_json("not json") == {} and core.agent_json("[1]") == {}
+
+
+def test_dirty_exempt(td):
+    """Dirt is any path git reports, except run bookkeeping and the globs `gate.dirty_exempt` names."""
+    root = os.path.join(td, "exempt")
+    os.makedirs(os.path.join(root, "coverage"))
+    subprocess.run(["git", "init", "-q", root], check=True)
+    for rel in ("coverage/c.xml", "stray.txt"):
+        with open(os.path.join(root, rel), "w") as f:
+            f.write("x")
+    try:
+        batch.exempt_dirt(core.DEFAULTS)
+        assert sorted(batch.dirty_paths(root)) == ["coverage/c.xml", "stray.txt"]
+        batch.exempt_dirt(core.merged(core.DEFAULTS, {"gate": {"dirty_exempt": ["coverage/**"]}}))
+        assert batch.dirty_paths(root) == ["stray.txt"]
+    finally:
+        batch.exempt_dirt(core.DEFAULTS)
+
+
 def main():
     for name in ("decompose.md", "merge.md", "spec-ticket.md"):
         assert os.path.getsize(os.path.join(PROMPTS, name)) <= 3072, name
@@ -1561,7 +1732,8 @@ def main():
              test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
              test_unmerged_tip_refused,
              test_parked_kept, test_agent_commit_not_merged, test_ticket_once, test_ticket_failed, test_orphan_merge_agent, test_agent_moves_head,
-             test_unresolved_conflicts, test_empty_pick, test_publish_refused, test_settle_publishing]
+             test_unresolved_conflicts, test_empty_pick, test_publish_refused, test_settle_publishing,
+             test_driver_commit_vs_human, test_ticket_retry_shares_slot, test_ticket_shell, test_archive_locked, test_dirty_exempt]
     only = os.environ.get("WF2_SELFTEST_ONLY")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         results = []
