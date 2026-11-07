@@ -16,6 +16,7 @@ sys.path.insert(0, SCRIPTS)
 import wf2 as core  # noqa: E402
 import wf2_batch as batch  # noqa: E402
 import wf_manifest  # noqa: E402
+import wf2_hooks  # noqa: E402
 import wf_verify  # noqa: E402
 
 WF2 = os.path.join(SCRIPTS, "wf2.py")
@@ -23,7 +24,7 @@ PROMPTS = os.path.join(os.path.dirname(SCRIPTS), "prompts")
 
 # Keyed by the basename of WF2_RUN and the role; each call takes the next action, the last repeats.
 FAKE_CLAUDE = r'''
-import json, os, sys, time
+import json, os, subprocess, sys, time
 role, prompt = os.environ["WF2_ROLE"], sys.stdin.read()
 run_dir = os.environ["WF2_RUN"]
 run = os.path.basename(run_dir)
@@ -53,6 +54,8 @@ for path, body in action.get("write", {}).items():
     open(path, "w", encoding="utf-8").write(body)
 for path in action.get("delete", []):
     os.remove(path)
+for args in action.get("git", []):
+    subprocess.run(["git"] + args, check=True, capture_output=True)
 out = {"session_id": "s-%s-%s-%d" % (run, role, step), "subtype": action.get("subtype", "success"), "num_turns": 1, "total_cost_usd": 0.01}
 if "result" in action:
     out["result"] = action["result"]
@@ -61,18 +64,24 @@ sys.exit(1 if out["subtype"] != "success" else 0)
 '''
 
 GATE = r'''#!/bin/sh
-common=$(git rev-parse --git-common-dir)
-sweep=0; test -s "$common/wf2-locks/sweep.lock" && sweep=1
-gate=0; test -s "$common/wf2-locks/gate.lock" && gate=1
+sweep=0; %(held)s sweep && sweep=1
+gate=0; %(held)s gate && gate=1
 branches=$(git for-each-ref --format='%%(objectname)' refs/heads/wt/ | tr '\n' ,)
 echo "gate $(git rev-parse HEAD) sweep=$sweep gate=$gate branches=$branches args=$*" >> "%(events)s"
 # Holds only a merged gate: the smoke fires there, and it ran just before this.
 if grep -q "smoke $(git rev-parse HEAD)" "%(events)s" 2>/dev/null; then
     while test -f "%(root)s/hold-gate"; do sleep 0.05; done
 fi
+if test "$sweep" = 1; then while test -f "%(root)s/hold-final"; do sleep 0.05; done; fi
 test -f red-a.txt && test -f red-b.txt && { echo "red: the two do not get along"; exit 1; }
 exit 0
 '''
+
+HELD = """import sys
+sys.path.insert(0, %r)
+import wf2
+sys.exit(0 if wf2.held(sys.argv[1]) else 1)
+""" % SCRIPTS
 
 SMOKE = r'''#!/bin/sh
 echo "smoke $(git rev-parse HEAD)" >> "%(events)s"
@@ -107,8 +116,12 @@ class Repo:
         fake = os.path.join(self.td, "fake_claude.py")
         with open(fake, "w", encoding="utf-8") as f:
             f.write(FAKE_CLAUDE)
+        held = os.path.join(self.td, "held.py")
+        with open(held, "w", encoding="utf-8") as f:
+            f.write(HELD)
+        self.held = '%s %s' % (shlex.quote(sys.executable.replace("\\", "/")), shlex.quote(held.replace("\\", "/")))
         with open(os.path.join(self.td, "gate.sh"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(GATE % {"events": self.events, "root": self.root})
+            f.write(GATE % {"events": self.events, "root": self.root, "held": self.held})
         with open(os.path.join(self.td, "smoke.sh"), "w", encoding="utf-8", newline="\n") as f:
             f.write(SMOKE % {"events": self.events})
         td_fwd = self.td.replace("\\", "/")
@@ -121,7 +134,7 @@ class Repo:
             "slots": {"defs": [{"path": p, "branch": "wt/%s" % os.path.basename(p)} for p in self.slot_paths],
                       "seed": {"copy": ["fixtures/deep", ".claude/wf/test-durations.json"],
                                "files": {".smoke-env.json": {"url": "http://localhost:{port}/", "connectionString": "Database={database};"}},
-                               "build": 'test -s "$(git rev-parse --git-common-dir)/wf2-locks/build.lock" && echo warm > .claude/wf/warm.txt',
+                               "build": self.held + ' build && echo warm > .claude/wf/warm.txt',
                                "database": "db_{name}", "port_base": 5100, "port_skip": [5101]}},
         }, cfg or {})}
         with open(os.path.join(self.root, ".claude/wf/config.json"), "w", encoding="utf-8") as f:
@@ -165,6 +178,38 @@ class Repo:
     def spawn(self, *args):
         return subprocess.Popen([sys.executable, WF2] + list(args), cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace", env=self.env)
+
+    def reconfigure(self, **ticket):
+        """Change the committed `wf2.ticket` keys; the slots follow the commit."""
+        path = os.path.join(self.root, ".claude/wf/config.json")
+        with open(path, encoding="utf-8") as f:
+            config = json.load(f)
+        config["wf2"]["ticket"].update(ticket)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "ticket config")
+        for s in self.slot_paths:
+            self.git("checkout", "-q", "-B", "wt/%s" % os.path.basename(s), "main", cwd=s)
+
+    def touch(self, name):
+        open(os.path.join(self.td, name), "w").close()
+
+    def remove(self, name):
+        os.remove(os.path.join(self.td, name))
+
+    def held_lock(self, name):
+        return core_held_in(self, name)
+
+    def pids(self, name):
+        code = "import sys; sys.path.insert(0, %r); import wf2; print(' '.join(map(str, wf2.lock_pids(%r))))" % (SCRIPTS, name)
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.root, capture_output=True, text=True)
+        return [int(x) for x in r.stdout.split()]
+
+    def set_manifest(self, change, prefix="queue-"):
+        m = self.manifest(prefix)
+        change(m)
+        wf_manifest.save(self.batch_dir(prefix), m)
 
     def log(self, ref="main"):
         return self.git("log", "--format=%s", ref).splitlines()
@@ -219,8 +264,19 @@ def check_ancestor(repo, sha, ref):
     return subprocess.run(["git", "merge-base", "--is-ancestor", sha, ref], cwd=repo.root).returncode == 0
 
 
+def ticket_follows_gate(repo, sub, tid):
+    """The ticket moved once, after the smoke and the merged gate on the commit it closed."""
+    events = repo.event_lines()
+    moved = [n for n, ln in enumerate(events) if ln.startswith("ticket %s " % tid)]
+    assert len(moved) == 1, events
+    assert any(ln == "smoke %s" % sub["merged"] for ln in events[:moved[0]]), "no smoke on the merged commit before the ticket"
+    assert any(ln.startswith("gate %s " % sub["merged"]) and "gate=1" in ln for ln in events[:moved[0]]), "no merged gate under gate.lock"
+    assert check_ancestor(repo, sub["merged"], events[moved[0]].split()[2]), "the ticket moved before its merge"
+
+
 def test_locks(td):
-    """Across worktrees, a killed holder clears at once, contention over a stale file never doubles."""
+    """Across worktrees, a killed holder clears at once, contention over a stale file never doubles;
+    a killed holder's live child keeps the lock taken until it exits, a reused pid does not."""
     repo = Repo(td, "locks", {}, slots=1, cfg={"slots": {"seed": {"build": None}}})
     holder_code = "import sys; sys.path.insert(0, %r); import wf2; \nwith wf2.lock(sys.argv[1]):\n    print('held', flush=True); import time; time.sleep(120)\n" % SCRIPTS
     cwd = os.getcwd()
@@ -250,7 +306,6 @@ def test_locks(td):
             assert waited < 1
         assert sorted(core.held_locks()) == []
 
-        # A killed waiter's marker does not read as a queue.
         h2 = subprocess.Popen([sys.executable, "-c", holder_code, "m"], cwd=repo.root, stdout=subprocess.PIPE, text=True)
         assert h2.stdout.readline().strip() == "held"
         w2 = subprocess.Popen([sys.executable, "-c", holder_code, "m"], cwd=repo.root, stdout=subprocess.PIPE, text=True)
@@ -263,7 +318,6 @@ def test_locks(td):
         h2.stdout.close()
         w2.stdout.close()
 
-        # Many takers of a lock whose file names a dead pid: at most one inside at any time.
         with open(os.path.join(core.lock_dir(), "many.lock"), "w", encoding="utf-8") as f:
             f.write("999999")
         probe = os.path.join(repo.td, "inside")
@@ -278,7 +332,6 @@ def test_locks(td):
             _, err = t.communicate(timeout=120)
             assert t.returncode == 0, err
 
-        # A sweep holds back while a gate is queued, and takes gate.lock for itself.
         cfg = {"locks": {"sweep_quiet_hours": None}}
         gate_holder = subprocess.Popen([sys.executable, "-c", holder_code, "gate"], cwd=repo.root, stdout=subprocess.PIPE, text=True)
         assert gate_holder.stdout.readline().strip() == "held"
@@ -306,13 +359,115 @@ def test_locks(td):
         assert entered.is_set()
         gate_holder.stdout.close()
         gate_waiter.stdout.close()
+
+        started = os.path.join(repo.td, "child-started").replace("\\", "/")
+        log = os.path.join(repo.td, "child.log").replace("\\", "/")
+        with_child = ("import sys; sys.path.insert(0, %r); import wf2\n"
+                      "with wf2.lock('c'):\n    wf2.wf_verify.run_cmd(%r, %r)\n" % (SCRIPTS, 'touch "%s"; sleep 120' % started, log))
+        holder = subprocess.Popen([sys.executable, "-c", with_child], cwd=repo.root)
+        wait_for(lambda: os.path.exists(started), "the holder's child", 30)
+        holder.kill()
+        holder.wait()
+        assert core.held("c"), "a killed holder's live child still holds the lock"
+        pids = core.lock_pids("c")
+        assert len(pids) == 2 and pids[0] == holder.pid, pids
+        waiter = subprocess.Popen([sys.executable, "-c", holder_code, "c"], cwd=repo.root, stdout=subprocess.PIPE, text=True)
+        wait_for(lambda: core.queued("c"), "the waiter on the orphan", 30)
+        time.sleep(0.5)
+        assert waiter.poll() is None and core.queued("c"), "nobody takes a lock over a live child"
+        wf_verify._kill_tree(pids[1])
+        assert waiter.stdout.readline().strip() == "held", "the lock frees when the child exits"
+        waiter.kill()
+        waiter.wait()
+        waiter.stdout.close()
+        wait_for(lambda: not core.held("c"), "the last holder's release", 30)
+
+        with open(os.path.join(core.lock_dir(), "reused.lock"), "w", encoding="utf-8") as f:
+            f.write("123\n%d not-its-start-time" % os.getpid())
+        assert not core.held("reused"), "a reused pid does not read as the recorded child"
+        with open(os.path.join(core.lock_dir(), "reused.lock"), "w", encoding="utf-8") as f:
+            f.write("123\n%d %s" % (os.getpid(), wf_verify.proc_stamp(os.getpid())))
+        assert core.held("reused")
+        os.remove(os.path.join(core.lock_dir(), "reused.lock"))
+
+        done_child = ("import sys; sys.path.insert(0, %r); import wf2\n"
+                      "with wf2.lock('d'):\n    wf2.wf_verify.run_cmd('true', %r)\n"
+                      "    print(open(wf2.lock_dir() + '/d.lock').read().count(chr(10)))\n" % (SCRIPTS, log))
+        r = subprocess.run([sys.executable, "-c", done_child], cwd=repo.root, capture_output=True, text=True)
+        assert r.stdout.strip() == "0", "a finished child leaves no record: " + r.stdout + r.stderr
     finally:
         os.chdir(cwd)
     assert core.in_quiet_hours([22, 7], 23) and core.in_quiet_hours([22, 7], 3) and not core.in_quiet_hours([22, 7], 12)
     assert core.in_quiet_hours([1, 5], 2) and not core.in_quiet_hours([1, 5], 5) and not core.in_quiet_hours(None, 3)
-    many = core.merged(core.DEFAULTS, {"gate": {"tests": "t {args}"}})
-    plan = core.gate_plan(many, ["src/%04d-a-quite-long-file-name-to-pass-the-limit.cs" % i for i in range(600)] + ["tests/a.cs"])
-    assert plan[-1][1] == "t --changed tests/a.cs", "an over-long changed list narrows to test sources"
+
+
+def test_gate_plan(td):
+    """A changed list past the command line limit keeps every path, in several test commands; a path
+    in any position fires its by_path rule; below the limit one command, as ever."""
+    many = core.merged(core.DEFAULTS, {"gate": {"tests": "t {args}", "by_path": [{"globs": ["Hosts/**"], "commands": ["boot"]}]}})
+    paths = ["src/%04d-a-quite-long-file-name-to-pass-the-limit.cs" % i for i in range(700)] + ["Custom/M/a.cs", "Hosts/h.cs", "tests/a.cs"]
+    plan = core.gate_plan(many, paths, ["K"])
+    tests = [c for kind, c in plan if kind == "tests"]
+    assert len(tests) > 1 and all(len(c) <= core.CHANGED_ARGS_LIMIT + 40 for c in tests), [len(c) for c in tests]
+    named = [p for c in tests for p in re.findall(r"--changed (\S+)", c)]
+    assert named == paths, "every changed path reaches a test command"
+    assert sum("--class K" in c for c in tests) == 1 and "--class K" in tests[-1]
+    assert ("boot", "boot") in plan and plan.index(("boot", "boot")) < plan.index(("tests", tests[0]))
+    assert core.gate_plan(many, ["a b.cs"], ["K"]) == [("tests", "t --changed 'a b.cs' --class K")]
+    assert core.gate_plan(many, [])[-1] == ("tests", "t ")
+
+
+def test_agent_process(td):
+    """The timeout is a hard limit: the tree dies and no inherited pipe holds the driver, also when the
+    agent itself exits first; credentials and settings files that bill elsewhere stay out."""
+    base = os.path.join(td, "agentproc").replace("\\", "/")
+    os.makedirs(os.path.join(base, ".claude"))
+    fake = os.path.join(base, "agent.py").replace("\\", "/")
+    with open(fake, "w", encoding="utf-8") as f:
+        f.write("import json, os, subprocess, sys, time\n"
+                "role = os.environ['WF2_ROLE']\n"
+                "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(25)'], close_fds=False)\n"
+                "open(%r + '/' + role + '.pid', 'w').write(str(g.pid))\n"
+                "open(%r + '/' + role + '.env', 'w').write(' '.join(os.environ))\n"
+                "print(sys.stdin.read()[:5] if role == 'review' else '', flush=True)\n"
+                "if role == 'build':\n    time.sleep(25)\n" % (base, base))
+    cfg = core.merged(core.DEFAULTS, {"claude_cmd": "%s %s" % (shlex.quote(sys.executable.replace("\\", "/")), shlex.quote(fake)), "agent_timeout_s": 2})
+
+    def pid_of(role):
+        with open(os.path.join(base, role + ".pid"), encoding="ascii") as f:
+            return int(f.read())
+    t0 = time.monotonic()
+    saved = {k: os.environ.get(k) for k in core.BILLING_ENV}
+    os.environ.update({k: "x" for k in core.BILLING_ENV})
+    try:
+        res = core.run_agent(cfg, base, "build", "the prompt", cwd=base)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                del os.environ[k]
+            else:
+                os.environ[k] = v
+    assert time.monotonic() - t0 < 15, "the limit did not hold: %.0fs" % (time.monotonic() - t0)
+    assert res["capped"] and res["exit"] == -1 and res["stderr"] == "timeout", res
+    assert wf_verify.proc_stamp(pid_of("build")) is None, "a grandchild outlived the limit"
+    env_seen = open(os.path.join(base, "build.env"), encoding="utf-8").read().split()
+    assert not [k for k in core.BILLING_ENV if k in env_seen], env_seen
+
+    t0 = time.monotonic()
+    res = core.run_agent(cfg, base, "review", "hello there", cwd=base)
+    assert time.monotonic() - t0 < 15, "a grandchild's pipe held the driver"
+    assert res["exit"] == 0 and not res["capped"], res
+    with open(os.path.join(base, "agent-review-1.json"), encoding="utf-8") as f:
+        assert f.read().strip() == "hello", "the prompt arrived on stdin"
+    wf_verify._kill_tree(pid_of("review"))
+
+    assert core.setting_sources(base) in (None, "user,project,local") or "local" in core.setting_sources(base)
+    with open(os.path.join(base, ".claude", "settings.local.json"), "w", encoding="utf-8") as f:
+        json.dump({"apiKeyHelper": "print-a-key"}, f)
+    assert "local" not in core.setting_sources(base), "a helper's settings file stays out"
+    with open(os.path.join(base, ".claude", "settings.json"), "w", encoding="utf-8") as f:
+        json.dump({"env": {"ANTHROPIC_AUTH_TOKEN": "x"}}, f)
+    assert "project" not in core.setting_sources(base)
 
 
 def test_slot_add(td):
@@ -328,7 +483,6 @@ def test_slot_add(td):
     assert open(os.path.join(a, ".claude/wf/warm.txt")).read().strip() == "warm", "the warm build ran under build.lock"
     assert batch.dirty_paths(a) == []
     assert repo.git("rev-parse", "--abbrev-ref", "HEAD", cwd=a) == "wt/slot-a"
-    # Seeded files survive a re-run; a database another worktree owns is refused.
     assert repo.driver("slot", "add", a, "--no-build").returncode == 0
     assert json.load(open(os.path.join(a, ".smoke-env.json"), encoding="utf-8"))["url"].endswith(":5100/")
     third = os.path.join(repo.td, "slot-x").replace("\\", "/")
@@ -347,10 +501,9 @@ def test_two_slot_queue(td):
         "spec-HER-3": {"spec": [{"write": {".claude/wf/specs/HER-3.md": "# Task\n\n**Ticket:** HER-3\n## Issue\ni\n## Success criteria\n- c\n"}, "result": "DONE"}]},
         "HER-3": {"build": [build({"c.txt": "c\n"}, "Add c")]},
     }
-    sweep = 'test -s "$(git rev-parse --git-common-dir)/wf2-locks/sweep.lock" && echo "sweep $(git rev-parse HEAD)" >> "%s"'
     repo = Repo(td, "queue", script, slots=2, cfg={})
     config = json.load(open(os.path.join(repo.root, ".claude/wf/config.json"), encoding="utf-8"))
-    config["wf2"]["gate"]["sweep"] = [sweep % repo.events]
+    config["wf2"]["gate"]["sweep"] = [repo.held + ' sweep && echo "sweep $(git rev-parse HEAD)" >> "%s"' % repo.events]
     config["wf2"]["ticket"]["transition"] = ('echo "ticket {id} $(git rev-parse main)" >> "%s"; touch "%s/{id}.merged"' % (repo.events, repo.td.replace("\\", "/")))
     with open(os.path.join(repo.root, ".claude/wf/config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f)
@@ -366,21 +519,13 @@ def test_two_slot_queue(td):
     assert sorted(repo.log()[:3]) == ["[HER-1] Add a", "[HER-2] Add b", "[HER-3] Add c"], repo.log()
     for f in ("a.txt", "b.txt", "c.txt"):
         assert repo.has(f)
-    # Two slots appended to the tracked lessons: union, no agent.
     lessons = repo.git("show", "main:" + core.LESSONS)
     assert '"from": "a"' in lessons and '"from": "b"' in lessons, lessons
     assert not os.path.exists(os.path.join(repo.td, "prompts", "merge-HER-2.merge"))
     m = repo.manifest()
     assert m["status"] == "done" and all(s["status"] == "closed" for s in m["subtasks"])
-    # Every ticket moved after a merged gate on a tree holding its commit.
-    events = repo.event_lines()
     for tid in ("HER-1", "HER-2", "HER-3"):
-        sub = repo.sub(m, tid)
-        i = next(n for n, ln in enumerate(events) if ln.startswith("ticket %s " % tid))
-        tip_then = events[i].split()[2]
-        assert check_ancestor(repo, sub["merged"], tip_then), "the ticket moved before its merge"
-        assert any(ln == "smoke %s" % sub["merged"] for ln in events[:i]), "no smoke on the merged commit before the ticket"
-        assert any(ln.startswith("gate %s " % sub["merged"]) and "gate=1" in ln for ln in events[:i]), "no merged gate under gate.lock"
+        ticket_follows_gate(repo, repo.sub(m, tid), tid)
     assert "archive/HER-2/gaps.md" in repo.prompt("HER-2.close.comment"), "the gap comment runs on the merged record"
     assert "commented" in " ".join(repo.sub(m, "HER-2")["tracker"])
     assert "HER-1.close.comment" not in os.listdir(os.path.join(repo.td, "prompts")), "no gaps, no comment"
@@ -438,7 +583,6 @@ def test_conflict_parks(td):
     assert "+A" in open(os.path.join(diff_dir, "integration.diff"), encoding="utf-8").read(), "both diffs reach the agent"
     assert "parked/HER-2" in r.stdout and "ticket untouched" in r.stdout, r.stdout
     assert batch.dirty_paths(repo.slot_paths[1]) == [] and batch.dirty_paths(repo.slot_paths[0]) == []
-    # Retried: the agent resolves this time, and the commit lands with its own subject.
     script["merge-HER-2"]["merge"] = [{}, {"write": {"shared.txt": "one\nA\nB\nthree\n"}, "result": "DONE\nkept both"}]
     repo.write_script(script)
     r = repo.driver("resume", os.path.relpath(repo.batch_dir(), repo.root).replace("\\", "/"), "--retry")
@@ -446,6 +590,7 @@ def test_conflict_parks(td):
     assert repo.git("show", "main:shared.txt").splitlines() == ["one", "A", "B", "three"]
     assert "HER-2" in repo.tickets() and repo.log().count("[HER-2] Change b") == 1
     assert repo.manifest()["status"] == "done"
+    ticket_follows_gate(repo, repo.sub(repo.manifest(), "HER-2"), "HER-2")
 
 
 def repo_config_touch(repo):
@@ -485,13 +630,15 @@ def test_red_merged_gate(td):
     assert repo.slot_head(0) == repo.git("rev-parse", "main") and repo.slot_head(1) == repo.git("rev-parse", "main")
     fail = [p for p in m["phases"] if p["phase"] == "merge-gate" and p["status"] == "fail"]
     assert fail and fail[0]["failed"] == "tests", m["phases"]
-    # A fix agent that does change the tree: re-gated, published, ticket moves.
+    landed = open(os.path.join(repo.batch_dir(), "merge-HER-2", "integration.diff"), encoding="utf-8").read()
+    assert "red-a.txt" in landed and "red-b.txt" not in landed, "what else landed leaves out the run's own commit: " + landed
     script["merge-HER-2"]["merge"] = [{}, {"delete": ["red-a.txt"], "result": "DONE\nremoved the clash"}]
     repo.write_script(script)
     r = repo.driver("resume", repo.batch_dir(), "--retry")
     assert r.returncode == 0, r.stdout + r.stderr
     assert repo.has("red-b.txt") and not repo.has("red-a.txt") and repo.tickets() == ["HER-1", "HER-2"]
     assert repo.log().count("[HER-2] Add b") == 1, "the fix folds into the run's one commit"
+    ticket_follows_gate(repo, repo.sub(repo.manifest(), "HER-2"), "HER-2")
 
 
 def test_halt_on_dirty(td):
@@ -508,7 +655,6 @@ def test_halt_on_dirty(td):
     assert r.returncode == 2 and "halted before any ticket" in r.stdout and "stray.txt" in r.stdout, r.stdout
     assert repo.log() == ["seed"], "nothing ran"
     os.remove(os.path.join(repo.slot_paths[0], "stray.txt"))
-    # Dirt during the batch: the transition runs in the slot, and litters it.
     path = os.path.join(repo.root, ".claude/wf/config.json")
     config = json.load(open(path, encoding="utf-8"))
     config["wf2"]["ticket"]["transition"] = 'echo "ticket {id} x" >> "%s"; echo x > stray.txt' % repo.events
@@ -523,7 +669,6 @@ def test_halt_on_dirty(td):
     assert repo.sub(m, "HER-1")["status"] == "closed"
     assert repo.sub(m, "HER-2")["status"] == "pending" and repo.sub(m, "HER-3")["status"] == "pending"
     assert "Continue with: wf2.py resume" in r.stdout
-    # Cleaned up, the same batch continues.
     os.remove(os.path.join(repo.slot_paths[0], "stray.txt"))
     config["wf2"]["ticket"]["transition"] = 'echo "ticket {id} x" >> "%s"' % repo.events
     with open(path, "w", encoding="utf-8") as f:
@@ -551,7 +696,6 @@ def test_stopped_run(td):
     assert os.path.isfile(os.path.join(repo.slot_paths[0], "half.txt")), "the diff stays for resume"
     assert m["batch"]["slots"][0]["held"] == 1
     assert "wf2.py resume .claude/wf/runs/HER-1" in r.stdout, r.stdout
-    # A plain resume leaves it alone; --retry finishes it and merges.
     r = repo.driver("resume", repo.batch_dir())
     assert r.returncode == 2 and repo.sub(repo.manifest(), "HER-1")["status"] == "stopped"
     script["HER-1"]["build"].append(build({"half.txt": "whole\n"}, "Finish half"))
@@ -618,7 +762,6 @@ def test_fan_epic(td):
     tip = repo.git("rev-parse", "main")
     assert [repo.slot_head(i) for i in range(3)] == [tip] * 3, "every slot branch moved to the merged commit"
     gates = [ln for ln in repo.event_lines() if ln.startswith("gate ")]
-    # Part 5's own gate is the first thing after wave 2: every branch was on the merged commit by then.
     own5 = [ln for ln in gates if ln.startswith("gate " + subs[4]["merged"])][-1]
     assert ("branches=" + ",".join([subs[4]["merged"]] * 3) + ",") in own5, own5
     finals = [ln for ln in gates if "sweep=1" in ln]
@@ -627,12 +770,10 @@ def test_fan_epic(td):
     events = repo.event_lines()
     assert [ln for ln in events if ln.startswith("ticket ")] and events.index(next(ln for ln in events if ln.startswith("ticket "))) > events.index(finals[0]), "the ticket follows the final gate"
     assert repo.tickets() == ["HER-9"]
-    # The wave gates saw the wave's files only.
     wave2 = [ln for ln in gates if "gate=1" in ln and subs[4]["merged"] in ln]
     assert wave2 and all("--changed f%d.txt" % n in wave2[0] for n in (2, 3, 4)) and "f1.txt" not in wave2[0], wave2
     brief = repo.prompt("HER-9-s5.build")
     assert "brief.md" in brief
-    # The retrieve agent gets the brief verbatim: the notes reached it.
     notes = repo.prompt("HER-9-s5.retrieve")
     assert "Upstream delivery notes" in notes and "Shipped part 2 as PART2X." in notes and "Shipped part 4 as PART4X." in notes, notes
     assert "Never switch, rebase, reset, merge or push" in notes
@@ -680,7 +821,6 @@ def test_epic_conflict(td):
     assert repo2.tickets() == [], "no ticket without the whole epic"
     assert repo2.has("parked/HER-9-s2:shared.txt".split(":")[1], "parked/HER-9-s2")
     assert m["status"] == "capped" and "parked/HER-9-s2" in r.stdout
-    # Retried with a resolving agent: the parked subtask lands, its dependent runs, the ticket moves.
     script["merge-HER-9-s2"] = {"merge": [{}, {"result": "DONE\nkept both", "write": {"shared.txt": "one\nA\nB\nthree\n"}}]}
     repo2.write_script(script)
     r = repo2.driver("resume", repo2.batch_dir("HER-9"), "--retry")
@@ -688,7 +828,6 @@ def test_epic_conflict(td):
     assert repo2.has("d.txt") and repo2.tickets() == ["HER-9"]
     assert repo2.git("show", "main:shared.txt").splitlines() == ["one", "A", "B", "three"]
 
-    # A graph that cannot run stops before any slot moves.
     bad = dict(graph, subtasks=[dict(graph["subtasks"][0], deps=[2]), dict(graph["subtasks"][1], deps=[1])])
     write_bad = dict(write)
     write_bad["{run}/graph.json"] = json.dumps(bad)
@@ -741,7 +880,6 @@ def test_resume_queue(td):
     wait_for(lambda: all(repo.sub(repo.manifest(), t).get("pid") for t in ("HER-1", "HER-2")), "the run pids")
     m = repo.manifest()
     kill_driver(driver)
-    # HER-1 dies with the driver; HER-2's process outlives it and finishes alone.
     wf_verify._kill_tree(repo.sub(m, "HER-1")["pid"])
     wait_for(lambda: not wf_verify._alive(repo.sub(m, "HER-1")["pid"]), "the dead run")
     b_slot = repo.slot_paths[[s["name"] for s in m["batch"]["slots"]].index(repo.sub(m, "HER-2")["slot"])]
@@ -758,7 +896,6 @@ def test_resume_queue(td):
     assert repo.prompt("HER-2.build").count("=====") == 1, "the finished run was not run again"
     assert repo.prompt("HER-1.build").count("=====") == 2
     assert repo.manifest()["status"] == "done"
-    # The one-shot rule: a resume over a live driver refuses.
     repo2 = Repo(td, "resume-live", {"HER-1": {"build": [dict(build({"a.txt": "a\n"}, "Add a"), mark="started-a", wait=["go-a"])]}}, slots=1)
     repo2.spec("HER-1")
     driver = repo2.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
@@ -788,7 +925,6 @@ def test_resume_mid_gate(td):
     kill_driver(driver)
     assert repo.sub(repo.manifest(), "HER-1")["status"] == "merging"
     assert repo.log() == ["seed"], "nothing published yet"
-    # The gate process outlived the driver and still holds the slot.
     sentinel = os.path.join(repo.slot_paths[0], "under-the-gate.txt")
     open(sentinel, "w").close()
     resumed = repo.spawn("resume", repo.batch_dir())
@@ -835,19 +971,574 @@ def test_resume_epic(td):
     assert [ln for ln in repo.event_lines() if "sweep=1" in ln and "--class Cls" in ln], "the final gate ran after the resume"
 
 
+def test_gate_dirt_refused(td):
+    """Dirt during the merged gate means the gated tree is not the one to publish: refused, the ticket
+    stays, resume refuses with the file intact, and once it is gone the batch finishes in the one slot."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]}}
+    repo = Repo(td, "gatedirt", script, slots=1)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    open(os.path.join(repo.root, "hold-gate"), "w").close()
+    driver = repo.spawn("queue", "HER-1", "HER-2", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: repo.smokes(), "the merged gate")
+    stray = os.path.join(repo.slot_paths[0], "gate-stray.txt")
+    with open(stray, "w") as f:
+        f.write("from a process nobody tracks")
+    os.remove(os.path.join(repo.root, "hold-gate"))
+    output = driver.communicate(timeout=180)[0]
+    driver.stdout.close()
+    assert driver.returncode == 2 and "Halted: slot slot-a is dirty" in output and "gate-stray.txt" in output, output
+    assert not repo.has("a.txt") and repo.tickets() == []
+    m = repo.manifest()
+    assert repo.sub(m, "HER-1")["status"] == "merging" and m["batch"]["slots"][0]["held"] == 1, m["subtasks"]
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 2 and "gate-stray.txt" in r.stdout, r.stdout + r.stderr
+    assert os.path.exists(stray), "resume wiped a file nobody can account for"
+    assert repo.sub(repo.manifest(), "HER-1")["status"] == "merging"
+    os.remove(stray)
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.tickets() == ["HER-1", "HER-2"] and repo.has("a.txt") and repo.has("b.txt")
+    assert repo.manifest()["batch"]["slots"][0]["held"] is None, "the hold ended with the recovery"
+
+
+def test_waiting_on_merge(td):
+    """A slot whose built run waits its turn to merge is still owned: a second batch cannot move it,
+    and dirt there stops the merge and every later resume before any file is touched."""
+    review = '```json\n{"findings": []}\n```'
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")], "review": [{"mark": "in-review", "wait": ["go-1"], "result": review}]},
+              "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b", wait=["in-review"])]},
+              "HER-3": {"build": [build({"c.txt": "c\n"}, "Add c")]}}
+    repo = Repo(td, "waiting", script, slots=2)
+    for t in ("HER-1", "HER-2", "HER-3"):
+        repo.spec(t)
+    open(os.path.join(repo.root, "hold-gate"), "w").close()
+    driver = repo.spawn("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "task", "--no-sweep")
+    wait_for(lambda: repo.smokes(), "HER-2's merged gate")
+    repo.touch("go-1")
+    wait_for(lambda: repo.sub(repo.manifest(), "HER-1")["status"] == "built", "HER-1 built, waiting on the merge")
+    m = repo.manifest()
+    assert repo.sub(m, "HER-1")["slot"] == "slot-a" and repo.sub(m, "HER-2")["status"] == "merging", m["subtasks"]
+    head = repo.slot_head(0)
+    r = repo.driver("queue", "HER-3", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and "in use by another driver" in r.stdout, r.stdout + r.stderr
+    assert repo.slot_head(0) == head, "a second batch moved a slot the first owns"
+    stray = os.path.join(repo.slot_paths[0], "waiting-stray.txt")
+    with open(stray, "w") as f:
+        f.write("x")
+    os.remove(os.path.join(repo.root, "hold-gate"))
+    output = driver.communicate(timeout=180)[0]
+    driver.stdout.close()
+    assert driver.returncode == 2 and "waiting-stray.txt" in output, output
+    assert repo.sub(repo.manifest(), "HER-1")["status"] == "built" and repo.has("b.txt") and not repo.has("a.txt")
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 2 and "nothing resumed" in r.stdout and "waiting-stray.txt" in r.stdout, r.stdout + r.stderr
+    assert os.path.exists(stray)
+    assert repo.slot_head(0) == head, "the built commit stays where the run left it"
+    os.remove(stray)
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sorted(repo.tickets()) == ["HER-1", "HER-2"] and repo.has("a.txt")
+
+
+def test_epic_dirty_resume(td):
+    """Killed during a wave's merged gate: a sibling's slot, untouched by the merge, is not wiped."""
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
+                          {"n": 2, "title": "B", "spec": "subtasks/2/spec.md", "deps": [], "tier": "simple"}]}
+    write = {"{run}/subtasks/%d/spec.md" % n: "# Part %d\n## Issue\ni\n## Success criteria\n- c\n" % n for n in (1, 2)}
+    write["{run}/graph.json"] = json.dumps(graph)
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]},
+              "HER-9-s1": {"build": [build({"a.txt": "a\n"}, "Add a")]},
+              "HER-9-s2": {"build": [build({"b.txt": "b\n"}, "Add b")]}}
+    repo = Repo(td, "epicdirty", script, slots=2)
+    write_epic_spec(repo)
+    open(os.path.join(repo.root, "hold-gate"), "w").close()
+    driver = repo.spawn("epic", "epic.md", "--slots", "2")
+    wait_for(lambda: repo.smokes(), "the wave's merged gate")
+    kill_driver(driver)
+    os.remove(os.path.join(repo.root, "hold-gate"))
+    m = repo.manifest("HER-9")
+    assert all(s["status"] == "merging" for s in m["subtasks"]), m["subtasks"]
+    sibling = m["batch"]["slots"][1]["path"]
+    stray = os.path.join(sibling, "sibling-stray.txt")
+    with open(stray, "w") as f:
+        f.write("x")
+    r = repo.driver("resume", repo.batch_dir("HER-9"))
+    assert r.returncode == 2 and "sibling-stray.txt" in r.stdout, r.stdout + r.stderr
+    assert os.path.exists(stray), "resume wiped a sibling's slot"
+    assert not repo.tickets()
+    os.remove(stray)
+    r = repo.driver("resume", repo.batch_dir("HER-9"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.has("a.txt") and repo.has("b.txt") and repo.tickets() == ["HER-9"]
+    assert all(s["held"] is None for s in wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))["batch"]["slots"])
+
+
+def test_epic_gate_dirt(td):
+    """Dirt during a wave's gate or the final gate: nothing is published, no ticket moves, and the epic
+    finishes once the file is gone."""
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"}]}
+    write = {"{run}/subtasks/1/spec.md": "# Part 1\ngate-extra: Cls\n## Issue\ni\n## Success criteria\n- c\n", "{run}/graph.json": json.dumps(graph)}
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]}, "HER-9-s1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
+    repo = Repo(td, "epicgatedirt", script, slots=1)
+    write_epic_spec(repo)
+    hold = os.path.join(repo.root, "hold-gate")
+    stray = os.path.join(repo.slot_paths[0], "epic-stray.txt")
+    open(hold, "w").close()
+    driver = repo.spawn("epic", "epic.md", "--slots", "1")
+    wait_for(lambda: repo.smokes(), "the wave's merged gate")
+    open(stray, "w").close()
+    os.remove(hold)
+    output = driver.communicate(timeout=180)[0]
+    driver.stdout.close()
+    assert driver.returncode == 2 and "epic-stray.txt" in output, output
+    assert not repo.has("a.txt") and not repo.tickets()
+    assert repo.manifest("HER-9")["subtasks"][0]["status"] == "merging"
+    assert os.path.exists(stray)
+    os.remove(stray)
+    final_hold = os.path.join(repo.root, "hold-final")
+    open(final_hold, "w").close()
+    resumed = repo.spawn("resume", repo.batch_dir("HER-9"))
+    wait_for(lambda: [ln for ln in repo.event_lines() if "sweep=1" in ln], "the final gate")
+    assert repo.has("a.txt")
+    open(stray, "w").close()
+    os.remove(final_hold)
+    resumed_output = resumed.communicate(timeout=180)[0]
+    resumed.stdout.close()
+    assert resumed.returncode == 2 and "epic-stray.txt" in resumed_output, resumed_output
+    assert repo.tickets() == [], "a ticket moved on a final gate whose tree was not the tip"
+    os.remove(stray)
+    r = repo.driver("resume", repo.batch_dir("HER-9"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.tickets() == ["HER-9"]
+
+
+def test_gate_litter(td):
+    """A red gate that leaves a file behind stops before the merge agent: `git add -A` would commit the
+    litter as the agent's fix."""
+    script = {"HER-1": {"build": [build({"red-a.txt": "a\n"}, "Add a")]},
+              "HER-2": {"build": [build({"red-b.txt": "b\n"}, "Add b", wait=["HER-1.merged"])]},
+              "merge-HER-2": {"merge": [{"result": "DONE\nnothing to change"}]}}
+    repo = Repo(td, "gatelitter", script, slots=2)
+    gate = os.path.join(repo.td, "gate.sh")
+    with open(gate, encoding="utf-8", newline="") as f:
+        body = f.read()
+    with open(gate, "w", encoding="utf-8", newline="\n") as f:
+        f.write(body.replace("test -f red-a.txt && test -f red-b.txt && {", "test -f red-a.txt && test -f red-b.txt && { echo x > gate-litter.txt;"))
+    repo_config_touch(repo)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    r = repo.driver("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and "gate-litter.txt" in r.stdout, r.stdout + r.stderr
+    assert "merge-HER-2.merge" not in os.listdir(os.path.join(repo.td, "prompts")), "the agent ran over the gate's litter"
+    assert not repo.has("red-b.txt") and repo.tickets() == ["HER-1"]
+
+
+def test_unmerged_tip_refused(td):
+    """Commits on a slot branch that integration does not hold: refused by a new batch, by `slot add`
+    and mid-batch, naming the commit; every commit stays on its branch."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]}}
+    repo = Repo(td, "unmerged", script, slots=1)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    slot = repo.slot_paths[0]
+    repo.git("commit", "-q", "--allow-empty", "-m", "a human's work", cwd=slot)
+    human = repo.git("rev-parse", "HEAD", cwd=slot)
+    r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and human[:8] in r.stdout and "wt/slot-a" in r.stdout, r.stdout + r.stderr
+    assert repo.git("rev-parse", "wt/slot-a") == human and repo.log() == ["seed"]
+    repo.git("branch", "wt/other", human)
+    fresh = os.path.join(repo.td, "slot-fresh").replace("\\", "/")
+    r = repo.driver("slot", "add", fresh, "--no-build", "--branch", "wt/other", "--database", "db_f", "--port", "5999")
+    assert r.returncode != 0 and human[:8] in r.stdout + r.stderr, r.stdout + r.stderr
+    assert repo.git("rev-parse", "wt/other") == human and not os.path.exists(fresh)
+    repo.git("merge", "-q", "--ff-only", human)
+    repo.reconfigure(transition='echo "ticket {id} x" >> "%s"; git commit -q --allow-empty -m "made during the batch"' % repo.events)
+    r = repo.driver("queue", "HER-1", "HER-2", "--slots", "1", "--tier", "simple", "--no-sweep")
+    during = repo.git("rev-parse", "wt/slot-a")
+    assert r.returncode == 2 and "Halted: slot slot-a holds %s" % during[:8] in r.stdout, r.stdout + r.stderr
+    assert repo.git("log", "-1", "--format=%s", "wt/slot-a") == "made during the batch"
+    assert repo.sub(repo.manifest(), "HER-2")["status"] == "pending"
+
+
+def test_parked_kept(td):
+    """A parked branch from before is not overwritten; a human's commits on this batch's parked branch
+    land under the run's subject through `--retry`, with no second merge agent."""
+    script = {"HER-1": {"build": [build({"shared.txt": "one\nA\nthree\n"}, "Change a")]},
+              "HER-2": {"build": [build({"shared.txt": "one\nB\nthree\n"}, "Change b", wait=["HER-1.merged"])]},
+              "merge-HER-2": {"merge": [{"result": "BLOCKED: A or B"}]}}
+    repo = Repo(td, "parked", script, slots=2)
+    repo_config_touch(repo)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    repo.git("branch", "parked/HER-2", "main")
+    older = repo.git("rev-parse", "parked/HER-2")
+    r = repo.driver("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2, r.stdout + r.stderr
+    sub = repo.sub(repo.manifest(), "HER-2")
+    assert repo.git("rev-parse", "parked/HER-2") == older, "an existing parked branch was overwritten"
+    assert sub["parked"] == "parked/HER-2-2" and repo.git("show", "parked/HER-2-2:shared.txt").splitlines()[1] == "B"
+    assert "parked/HER-2-2" in r.stdout
+
+    fix = os.path.join(repo.td, "fix").replace("\\", "/")
+    repo.git("worktree", "add", "-q", "--detach", fix, "main")
+    repo.git("checkout", "-q", "parked/HER-2-2", "--", ".", cwd=fix)
+    with open(os.path.join(fix, "shared.txt"), "w", newline="\n") as f:
+        f.write("one\nA\nB by hand\nthree\n")
+    repo.git("add", "-A", cwd=fix)
+    repo.git("commit", "-qm", "first half of the fix", cwd=fix)
+    with open(os.path.join(fix, "human.txt"), "w", newline="\n") as f:
+        f.write("h\n")
+    repo.git("add", "-A", cwd=fix)
+    repo.git("commit", "-qm", "second half of the fix", cwd=fix)
+    fixed = repo.git("rev-parse", "HEAD", cwd=fix)
+    repo.git("branch", "-f", "parked/HER-2-2", fixed)
+    repo.git("worktree", "remove", "--force", fix)
+    repo.set_manifest(lambda m: m["batch"]["slots"][0].update(held=2))
+    r = repo.driver("resume", repo.batch_dir(), "--retry")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert all(s["held"] is None for s in repo.manifest()["batch"]["slots"]), "a parked sub's hold ended with a clean slot"
+    assert repo.git("show", "main:shared.txt").splitlines() == ["one", "A", "B by hand", "three"] and repo.has("human.txt")
+    assert repo.log().count("[HER-2] Change b") == 1, repo.log()
+    assert "first half of the fix" not in repo.log()
+    assert repo.prompt("merge-HER-2.merge").count("=====") == 1, "the human's fix needs no agent"
+    assert repo.git("rev-parse", "parked/HER-2-2") == fixed and repo.git("rev-parse", "parked/HER-2") == older
+    ticket_follows_gate(repo, repo.sub(repo.manifest(), "HER-2"), "HER-2")
+
+
+def test_agent_commit_not_merged(td):
+    """An agent's commit followed by a capped run never merges: only the run's green close does."""
+    commit = [["add", "-A"], ["commit", "-qm", "the agent committed"]]
+    script = {"HER-1": {"build": [dict(build({"a.txt": "a\n"}, "Add a"), git=commit, subtype="error_max_turns"), {"result": "DONE\nsubject: A\nA.\n"}]},
+              "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]}}
+    repo = Repo(td, "agentcommit", script, slots=2)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2, r.stdout + r.stderr
+    m = repo.manifest()
+    sub = repo.sub(m, "HER-1")
+    assert sub["status"] == "stopped" and "did not close" in sub["stop"], sub
+    assert not repo.has("a.txt") and not repo.tickets() and m["batch"]["slots"][0]["held"] == 1
+    assert "the agent committed" in repo.log("wt/slot-a") and "did not close" in r.stdout, r.stdout
+
+
+def test_ticket_once(td):
+    """Across a kill a ticket call neither repeats nor overlaps: an orphaned call holds the slot until
+    it ends, a journal skips what ran, a repeat after a closed sub moves nothing. With the call killed
+    too and no tracker to ask, it is not repeated and says so; with `state`, a call that landed is not
+    repeated and a ticket a human advanced stays. A retried comment is told to look before it posts."""
+    gapped = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a", gaps="- half | needs a user decision")]},
+              "HER-1.close": {"comment": [{"result": "commented"}]}}
+    repo = Repo(td, "ticketorphan", gapped, slots=1)
+    td_fwd = repo.td.replace("\\", "/")
+    holding = 'touch "%s/started-{id}"; while test -f "%s/hold-ticket"; do sleep 0.05; done; ' % (td_fwd, td_fwd)
+    repo.reconfigure(transition=holding + 'echo "ticket {id} x" >> "%s"' % repo.events)
+    repo.spec("HER-1")
+    repo.touch("hold-ticket")
+    driver = repo.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: os.path.exists(os.path.join(repo.td, "started-HER-1")), "the transition")
+    assert repo.sub(repo.manifest(), "HER-1")["status"] == "merged"
+    kill_driver(driver)
+    resumed = repo.spawn("resume", repo.batch_dir())
+    time.sleep(1.5)
+    assert resumed.poll() is None and repo.tickets() == [], "resume runs alongside the orphaned ticket call"
+    repo.remove("hold-ticket")
+    output = resumed.communicate(timeout=120)[0]
+    resumed.stdout.close()
+    assert resumed.returncode == 0, output
+    assert repo.tickets() == ["HER-1"], repo.tickets()
+    assert repo.prompt("HER-1.close.comment").count("=====") == 1, "one comment"
+    repo.set_manifest(lambda m: m["subtasks"][0].update(status="merged"))
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.tickets() == ["HER-1"] and repo.prompt("HER-1.close.comment").count("=====") == 1, "a journal skips what ran"
+
+    repo2 = Repo(td, "ticketkilled", {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}, slots=1)
+    td2 = repo2.td.replace("\\", "/")
+    repo2.reconfigure(transition='touch "%s/started-{id}"; while test -f "%s/hold-ticket"; do sleep 0.05; done; echo "ticket {id} x" >> "%s"' % (td2, td2, repo2.events))
+    repo2.spec("HER-1")
+    repo2.touch("hold-ticket")
+    driver = repo2.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: os.path.exists(os.path.join(repo2.td, "started-HER-1")), "the transition")
+    pids = repo2.pids("slot-slot-a")
+    kill_driver(driver)
+    wf_verify._kill_tree(pids[0])
+    wait_for(lambda: not repo2.held_lock("slot-slot-a"), "the ticket call's death")
+    repo2.set_manifest(lambda m: m["batch"]["slots"][0].update(held=1))
+    repo2.remove("hold-ticket")
+    r = repo2.driver("resume", repo2.batch_dir())
+    assert r.returncode == 0 and "not repeated" in r.stdout, r.stdout + r.stderr
+    m = repo2.manifest()
+    assert repo2.tickets() == [] and repo2.sub(m, "HER-1")["status"] == "closed", "the killed close finishes without a second call"
+    assert m["batch"]["slots"][0]["held"] is None, "the hold ended on the merged path"
+
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]},
+              "HER-3": {"build": [build({"c.txt": "c\n"}, "Add c")]}}
+    repo3 = Repo(td, "ticketstate", script, slots=1)
+    td3 = repo3.td.replace("\\", "/")
+    repo3.reconfigure(state='cat "%s/state-{id}.txt"' % td3, move_from="^Open$",
+                      transition='echo "ticket {id} x" >> "%s"; echo Moved > "%s/state-{id}.txt"; touch "%s/started-{id}"; '
+                                 'while test -f "%s/hold-{id}"; do sleep 0.05; done' % (repo3.events, td3, td3, td3))
+    for t, state in (("HER-1", "Open"), ("HER-2", "Done"), ("HER-3", "Open")):
+        repo3.spec(t)
+        with open(os.path.join(repo3.td, "state-%s.txt" % t), "w") as f:
+            f.write(state + "\n")
+    repo3.touch("hold-HER-1")
+    driver = repo3.spawn("queue", "HER-1", "HER-2", "HER-3", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: os.path.exists(os.path.join(repo3.td, "started-HER-1")), "the transition")
+    pids = repo3.pids("slot-slot-a")
+    kill_driver(driver)
+    wf_verify._kill_tree(pids[0])
+    wait_for(lambda: not repo3.held_lock("slot-slot-a"), "the ticket call's death")
+    repo3.remove("hold-HER-1")
+    r = repo3.driver("resume", repo3.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo3.tickets() == ["HER-1", "HER-3"], repo3.tickets()
+    assert "HER-1: left at Moved" in r.stdout and "HER-2: left at Done" in r.stdout, r.stdout
+
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a", gaps="- half | needs a user decision")]},
+              "HER-1.close": {"comment": [{"mark": "commenting", "wait": ["never"], "result": "x"}, {"result": "commented"}]}}
+    repo4 = Repo(td, "ticketcomment", script, slots=1)
+    repo4.spec("HER-1")
+    driver = repo4.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: os.path.exists(os.path.join(repo4.td, "commenting")), "the comment agent")
+    pids = repo4.pids("slot-slot-a")
+    assert len(pids) >= 2, "the agent is recorded on the slot lock: %s" % pids
+    kill_driver(driver)
+    wf_verify._kill_tree(pids[0])
+    wait_for(lambda: not repo4.held_lock("slot-slot-a"), "the ticket call's death")
+    r = repo4.driver("resume", repo4.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    prompts = repo4.prompt("HER-1.close.comment").split("=====")
+    assert "cut off" not in prompts[0] and "cut off" in prompts[1], prompts
+    assert repo4.tickets() == ["HER-1"], "the transition ran before the kill and is not repeated"
+
+
+def test_ticket_failed(td):
+    """A failed ticket call is no close: not done, exit 2, named in the report, retried by a plain resume."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
+    repo = Repo(td, "ticketfail", script, slots=1)
+    guarded = 'if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (repo.td.replace("\\", "/"), repo.events)
+    repo.reconfigure(transition=guarded)
+    repo.spec("HER-1")
+    r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and "not done" in r.stdout and "FAILED: HER-1 transition: tracker down" in r.stdout, r.stdout + r.stderr
+    m = repo.manifest()
+    assert repo.sub(m, "HER-1")["status"] == "ticket_failed" and m["status"] != "done" and repo.has("a.txt")
+    assert "Continue with: wf2.py resume" in r.stdout
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 2 and repo.sub(repo.manifest(), "HER-1")["status"] == "ticket_failed", "still down, still visible"
+    repo.touch("tracker-up")
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0 and "Outcome: done" in r.stdout, r.stdout + r.stderr
+    assert repo.tickets() == ["HER-1"] and repo.sub(repo.manifest(), "HER-1")["status"] == "closed"
+
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"}]}
+    write = {"{run}/subtasks/1/spec.md": "# Part 1\n## Issue\ni\n## Success criteria\n- c\n", "{run}/graph.json": json.dumps(graph)}
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]}, "HER-9-s1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
+    repo2 = Repo(td, "ticketfailepic", script, slots=1)
+    repo2.reconfigure(transition='if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (repo2.td.replace("\\", "/"), repo2.events))
+    write_epic_spec(repo2)
+    r = repo2.driver("epic", "epic.md", "--slots", "1")
+    m = repo2.manifest("HER-9")
+    assert r.returncode == 2 and "FAILED" in r.stdout and m["batch"]["stage"] == "tickets" and m["status"] != "done", r.stdout + r.stderr
+    assert not repo2.has("archive/HER-9/manifest.json")
+    repo2.touch("tracker-up")
+    r = repo2.driver("resume", repo2.batch_dir("HER-9"))
+    assert r.returncode == 0 and repo2.tickets() == ["HER-9"] and repo2.has("archive/HER-9/manifest.json"), r.stdout + r.stderr
+
+
+def test_orphan_merge_agent(td):
+    """A driver killed under a merge agent: resume waits for the agent, keeps what it left on a rescue
+    ref, gives the commit its one agent again, and publishes only the gated commit."""
+    script = {"HER-1": {"build": [build({"red-a.txt": "a\n"}, "Add a")]},
+              "HER-2": {"build": [build({"red-b.txt": "b\n"}, "Add b", wait=["HER-1.merged"])]},
+              "merge-HER-2": {"merge": [{"mark": "agent-on", "wait": ["go-agent"], "write": {"orphan.txt": "edit\n"}, "result": "DONE\nfixed"},
+                                        {"delete": ["red-a.txt"], "result": "DONE\nremoved the clash"}]}}
+    repo = Repo(td, "orphanagent", script, slots=2)
+    repo_config_touch(repo)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    driver = repo.spawn("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: os.path.exists(os.path.join(repo.td, "agent-on")), "the merge agent")
+    m = repo.manifest()
+    sub = repo.sub(m, "HER-2")
+    assert sub["status"] == "fixing", sub
+    kill_driver(driver)
+    tip = repo.git("rev-parse", "main")
+    repo.set_manifest(lambda m: repo.sub(m, "HER-2") and [s.update(held=2) for s in m["batch"]["slots"] if s["name"] == sub["slot"]])
+    resumed = repo.spawn("resume", repo.batch_dir())
+    time.sleep(1.5)
+    assert resumed.poll() is None and repo.held_lock("slot-" + sub["slot"]), "resume runs under a live merge agent"
+    assert repo.git("rev-parse", "main") == tip and repo.prompt("merge-HER-2.merge").count("=====") == 1
+    repo.touch("go-agent")
+    output = resumed.communicate(timeout=180)[0]
+    resumed.stdout.close()
+    assert resumed.returncode == 0, output
+    assert repo.prompt("merge-HER-2.merge").count("=====") == 2, "the agent got its one try again"
+    assert repo.has("red-b.txt") and not repo.has("red-a.txt") and not repo.has("orphan.txt"), "the orphan's edit reached the integration branch"
+    ticket_follows_gate(repo, repo.sub(repo.manifest(), "HER-2"), "HER-2")
+    assert all(s["held"] is None for s in repo.manifest()["batch"]["slots"]), "the hold ended on the fixing path"
+    rescue = repo.git("for-each-ref", "--format=%(refname)", "refs/wf2/rescue/").splitlines()
+    assert len(rescue) == 1 and repo.git("show", rescue[0] + ":orphan.txt") == "edit", rescue
+
+
+def test_agent_moves_head(td):
+    """A merge agent that switches the slot's branch is no fix: the driver never moves that branch, the
+    slot goes back, the commit parks."""
+    script = {"HER-1": {"build": [build({"red-a.txt": "a\n"}, "Add a")]},
+              "HER-2": {"build": [build({"red-b.txt": "b\n"}, "Add b", wait=["HER-1.merged"])]},
+              "merge-HER-2": {"merge": [{"delete": ["red-a.txt"], "git": [["checkout", "-q", "-b", "elsewhere"]], "result": "DONE\nfixed"}]}}
+    repo = Repo(td, "agentmoves", script, slots=2)
+    repo_config_touch(repo)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    r = repo.driver("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2, r.stdout + r.stderr
+    sub = repo.sub(repo.manifest(), "HER-2")
+    assert sub["status"] == "parked" and "moved HEAD" in sub["stop"], sub
+    assert repo.git("log", "-1", "--format=%s", "elsewhere") == "[HER-2] Add b", "the driver moved the branch the agent switched to"
+    assert not repo.has("red-b.txt") and repo.tickets() == ["HER-1"]
+    for i, s in enumerate(repo.slot_paths):
+        assert repo.git("symbolic-ref", "--short", "HEAD", cwd=s) == "wt/%s" % os.path.basename(s) and batch.dirty_paths(s) == []
+        assert repo.slot_head(i) == repo.git("rev-parse", "main")
+
+
+def test_unresolved_conflicts(td):
+    """DONE proves nothing: markers left in the tree, or a modify/delete conflict left as it stopped, park."""
+    script = {"HER-1": {"build": [build({"shared.txt": "one\nA\nthree\n"}, "Change a")]},
+              "HER-2": {"build": [build({"shared.txt": "one\nB\nthree\n"}, "Change b", wait=["HER-1.merged"])]},
+              "merge-HER-2": {"merge": [{"write": {"shared.txt": "<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n"}, "result": "DONE\nresolved"}]},
+              "HER-3": {"build": [dict(build({"c.txt": "c\n"}, "Remove seed"), delete=["seed.txt"])]},
+              "HER-4": {"build": [build({"seed.txt": "changed\n"}, "Change seed", wait=["HER-3.merged"])]},
+              "merge-HER-4": {"merge": [{"result": "DONE\nresolved"}]}}
+    repo = Repo(td, "unresolved", script, slots=2)
+    repo_config_touch(repo)
+    for t in ("HER-1", "HER-2", "HER-3", "HER-4"):
+        repo.spec(t)
+    r = repo.driver("queue", "HER-1", "HER-2", "HER-3", "HER-4", "--slots", "2", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2, r.stdout + r.stderr
+    m = repo.manifest()
+    assert repo.sub(m, "HER-2")["status"] == "parked" and repo.sub(m, "HER-4")["status"] == "parked", m["subtasks"]
+    assert repo.git("show", "main:shared.txt").splitlines()[1] == "A" and not repo.has("seed.txt")
+    assert sorted(repo.tickets()) == ["HER-1", "HER-3"], repo.tickets()
+    assert "[HER-2] Change b" not in repo.log() and "[HER-4] Change seed" not in repo.log()
+
+
+def test_empty_pick(td):
+    """A commit the integration branch already holds merges as nothing: no gate, no publish, no new ticket."""
+    repo = Repo(td, "emptypick", {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}, slots=1)
+    repo.spec("HER-1")
+    r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 0, r.stdout + r.stderr
+    tip = repo.git("rev-parse", "main")
+    smokes = len(repo.smokes())
+    repo.set_manifest(lambda m: m["subtasks"][0].update(status="built", merged=None))
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    sub = repo.sub(repo.manifest(), "HER-1")
+    assert sub["status"] == "closed" and sub["merged"] == tip and repo.git("rev-parse", "main") == tip, sub
+    assert len(repo.smokes()) == smokes and repo.tickets() == ["HER-1"]
+    assert batch.dirty_paths(repo.slot_paths[0]) == []
+    assert not os.path.exists(os.path.join(repo.git("rev-parse", "--git-path", "CHERRY_PICK_HEAD", cwd=repo.slot_paths[0])))
+
+
+def test_publish_refused(td):
+    """The integration branch moved under a gate: compare-and-swap or fast-forward refuses, the other
+    commit survives, the run stays built, a resume merges it on the new tip. Both shapes of branch."""
+    repo = Repo(td, "cas", {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}, slots=1)
+    repo.spec("HER-1")
+    repo.git("branch", "release", "main")
+    open(os.path.join(repo.root, "hold-gate"), "w").close()
+    driver = repo.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep", "--integration", "release")
+    wait_for(lambda: repo.smokes(), "the merged gate")
+    other = repo.git("commit-tree", "release^{tree}", "-p", "release", "-m", "landed meanwhile")
+    repo.git("update-ref", "refs/heads/release", other)
+    os.remove(os.path.join(repo.root, "hold-gate"))
+    output = driver.communicate(timeout=180)[0]
+    driver.stdout.close()
+    assert driver.returncode == 2 and "did not take HER-1" in output, output
+    assert repo.git("rev-parse", "release") == other, "a compare-and-swap overwrote the other commit"
+    assert repo.sub(repo.manifest(), "HER-1")["status"] == "built" and not repo.tickets()
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert check_ancestor(repo, other, "release") and repo.has("a.txt", "release") and repo.tickets() == ["HER-1"]
+
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"}]}
+    write = {"{run}/subtasks/1/spec.md": "# Part 1\n## Issue\ni\n## Success criteria\n- c\n", "{run}/graph.json": json.dumps(graph)}
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]}, "HER-9-s1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
+    repo2 = Repo(td, "casepic", script, slots=1)
+    write_epic_spec(repo2)
+    open(os.path.join(repo2.root, "hold-gate"), "w").close()
+    driver = repo2.spawn("epic", "epic.md", "--slots", "1")
+    wait_for(lambda: repo2.smokes(), "the wave's merged gate")
+    repo2.write("meanwhile.txt", "m\n")
+    repo2.git("add", "meanwhile.txt")
+    repo2.git("commit", "-qm", "landed meanwhile")
+    other = repo2.git("rev-parse", "main")
+    os.remove(os.path.join(repo2.root, "hold-gate"))
+    output = driver.communicate(timeout=180)[0]
+    driver.stdout.close()
+    assert driver.returncode == 2 and "did not take wave 1" in output, output
+    assert repo2.git("rev-parse", "main") == other and repo2.manifest("HER-9")["subtasks"][0]["status"] == "built"
+    r = repo2.driver("resume", repo2.batch_dir("HER-9"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert check_ancestor(repo2, other, "main") and repo2.has("a.txt") and repo2.tickets() == ["HER-9"]
+
+
+def test_settle_publishing(td):
+    """A kill around the publish: a tip that took the gated commit closes without a second gate; a tip
+    that did not re-merges and gates again. The pending record is gone either way."""
+    def killed_in_gate(name):
+        repo = Repo(td, name, {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}, slots=1)
+        repo.spec("HER-1")
+        repo.git("branch", "release", "main")
+        open(os.path.join(repo.root, "hold-gate"), "w").close()
+        driver = repo.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep", "--integration", "release")
+        wait_for(lambda: repo.smokes(), "the merged gate")
+        kill_driver(driver)
+        os.remove(os.path.join(repo.root, "hold-gate"))
+        wait_for(lambda: not repo.held_lock("slot-slot-a"), "the orphan gate")
+        head = repo.slot_head()
+        repo.set_manifest(lambda m: m["batch"].update(publishing={"sha": head, "subs": {"1": head}}))
+        return repo, head
+
+    repo, head = killed_in_gate("settletook")
+    repo.git("update-ref", "refs/heads/release", head)
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = repo.manifest()
+    assert m["batch"]["publishing"] is None and repo.sub(m, "HER-1")["merged"] == head
+    assert len(repo.smokes()) == 1 and repo.tickets() == ["HER-1"], "a published commit is not gated again"
+
+    repo, head = killed_in_gate("settlemissed")
+    r = repo.driver("resume", repo.batch_dir())
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = repo.manifest()
+    assert m["batch"]["publishing"] is None and repo.has("a.txt", "release")
+    assert len(repo.smokes()) == 2 and repo.tickets() == ["HER-1"], "an unpublished commit is merged and gated again"
+
+
 def main():
     for name in ("decompose.md", "merge.md", "spec-ticket.md"):
         assert os.path.getsize(os.path.join(PROMPTS, name)) <= 3072, name
     assert batch.graph_errors({"subtasks": [{"n": 1, "deps": [1], "spec": "x"}]}, ".") == ["subtask 1 has no spec at x"]
     if os.name == "nt":
         real = wf_verify.shutil.which
-        wf_verify.shutil.which = lambda name: r"C:\Windows\system32\bash.exe"
         try:
-            assert "system32" not in wf_verify.find_bash().lower(), "the WSL launcher runs no configured command"
+            for alias in (r"C:\Windows\system32\bash.exe", r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash.exe"):
+                wf_verify.shutil.which = lambda name, found=alias: found
+                assert wf_verify.find_bash().lower() != alias.lower(), "the WSL launcher runs no configured command"
         finally:
             wf_verify.shutil.which = real
-    tests = [test_locks, test_slot_add, test_two_slot_queue, test_integration_unchecked, test_conflict_parks, test_red_merged_gate, test_halt_on_dirty,
-             test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_resume_queue, test_resume_mid_gate, test_resume_epic]
+    wf2_hooks.selftest()
+    tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_two_slot_queue, test_integration_unchecked, test_conflict_parks,
+             test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_resume_queue,
+             test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
+             test_unmerged_tip_refused,
+             test_parked_kept, test_agent_commit_not_merged, test_ticket_once, test_ticket_failed, test_orphan_merge_agent, test_agent_moves_head,
+             test_unresolved_conflicts, test_empty_pick, test_publish_refused, test_settle_publishing]
     only = os.environ.get("WF2_SELFTEST_ONLY")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         results = []
