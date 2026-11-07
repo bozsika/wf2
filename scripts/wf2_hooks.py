@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code hooks for wf2 workers; inert unless env WF2_RUN is set.
 
-`pre` (PreToolUse): the range-read and raw-build denials, the role's edit fence, and the
-soft cap on rounds. `post` (PostToolUse on Edit/Write): one line per KB doc owning the edited
+`pre` (PreToolUse): the range-read and raw-build denials, the denial of git commands that move
+what the driver owns, the role's edit fence, and the soft cap on rounds. `post` (PostToolUse on Edit/Write): one line per KB doc owning the edited
 path, which is how a build agent learns of an implementation-time failure mode before its next
 edit there; about 280 bytes per doc. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
 WF2_ROLE, WF2_SOFT_CAP (0 = record only), WF2_EDIT_ONLY / WF2_EDIT_DENY (regex / json file
@@ -10,6 +10,7 @@ of forbidden paths), WF2_KB_PATHS (json from the driver)."""
 import json
 import os
 import re
+import shlex
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +32,14 @@ RAW_COMMANDS = [
     (re.compile(r"\bwf_verify\.py\b|\bwf\.mjs\s+test-(scoped|parallel)\b"),
      "the driver runs the gate after you return; use the wf2 test command for your own tests"),
 ]
+GIT_REFUSED = ("the driver commits and moves this branch: leave your change in the tree and return. `git %s` is refused; "
+               "reads, `git add` and restoring a path are not")
+# Verbs that never leave HEAD, the branches and the shared stash as the driver left them.
+GIT_NEVER = {"commit", "push", "pull", "rebase", "merge", "cherry-pick", "revert", "am", "switch", "update-ref",
+             "filter-branch", "replace"}
+GIT_GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+SHELLS = {"bash", "sh", "zsh", "pwsh", "powershell", "cmd"}
+COMMAND_PREFIXES = {"then", "do", "else", "if", "elif", "while", "until", "!", "{", "time", "command", "exec", "env", "sudo"}
 WHOLE_FILE = [
     re.compile(r"(?:^|[;&|]\s*)cat\s+(?P<f>[^\s|;&>]+)\s*(?:$|[;&|])"),
     re.compile(r"\bsed\s+-n\s+['\"]?1,\$p['\"]?\s+(?P<f>[^\s|;&>]+)"),
@@ -99,6 +108,65 @@ def rounds_done(transcript, agent_id):
     return len(seen)
 
 
+def git_moves(args):
+    """Whether `git <args>` moves HEAD or a branch, or drops work from the tree."""
+    verb, rest = args[0], args[1:]
+    if verb in GIT_NEVER:
+        return True
+    if verb == "checkout":
+        return "--" not in rest
+    if verb == "reset":
+        return "--" not in rest or any(a in ("--hard", "--soft", "--mixed", "--merge", "--keep") for a in rest)
+    if verb == "branch":
+        return any(a in ("-f", "--force", "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy") for a in rest)
+    if verb == "stash":
+        return not rest or rest[0] not in ("list", "show")
+    if verb == "worktree":
+        return not rest or rest[0] != "list"
+    if verb == "clean":
+        return not any(a in ("-n", "--dry-run") for a in rest)
+    return False
+
+
+def refused_git(cmd):
+    """The first git verb in this command line that `git_moves` refuses, or None. Reads the words the
+    shell would run, so a pattern naming `git commit` in a grep or an echo stays allowed."""
+    try:
+        lex = shlex.shlex(cmd.replace("\r", "").replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+        lex.whitespace_split, lex.commenters, lex.escape = True, "", ""
+        tokens = list(lex)
+    except ValueError:
+        m = re.search(r"\bgit\s+(%s)\b" % "|".join(sorted(GIT_NEVER)), cmd)
+        return m.group(1) if m else None
+    segments, segment = [], []
+    for tok in tokens:
+        if tok and all(c in ";&|()" for c in tok):
+            segments.append(segment)
+            segment = []
+        else:
+            segment.append(tok.strip("`"))
+    segments.append(segment)
+    for words in segments:
+        while words and (words[0] in COMMAND_PREFIXES or re.match(r"\w+=", words[0])):
+            words = words[1:]
+        if not words:
+            continue
+        name = re.split(r"[\\/]", words[0])[-1].lower()
+        name = name[:-4] if name.endswith(".exe") else name
+        if name in SHELLS:
+            for w in words[1:]:
+                if " " in w and refused_git(w):
+                    return refused_git(w)
+        if name != "git":
+            continue
+        args = words[1:]
+        while args and args[0].startswith("-"):
+            args = args[2:] if args[0] in GIT_GLOBAL_WITH_VALUE else args[1:]
+        if args and git_moves(args):
+            return args[0]
+    return None
+
+
 def denial(hook, env):
     """The reason to refuse this tool call, or None."""
     tool, ti, cwd = hook.get("tool_name"), hook.get("tool_input") or {}, hook.get("cwd")
@@ -112,6 +180,9 @@ def denial(hook, env):
         for pattern, reason in RAW_COMMANDS:
             if pattern.search(cmd):
                 return reason
+        verb = refused_git(cmd)
+        if verb:
+            return GIT_REFUSED % verb
         for pattern in WHOLE_FILE:
             m = pattern.search(cmd)
             if m and must_range(m.group("f"), cwd, env):
@@ -228,6 +299,21 @@ def selftest():
         assert denial(call("PowerShell", command="Get-Content %s" % long_file), env)
         assert not denial(call("PowerShell", command="Get-Content %s -TotalCount 5" % long_file), env)
         assert denial(call("Write", file_path=short_file, content="x"), env)
+        for cmd in ("git commit -m x", "git add -A && git commit -qm x", "cd sub; git push", "git -C ../o -c a=b commit",
+                    "git reset --hard", "git reset --soft HEAD^", "git reset HEAD~1", "git checkout main", "git checkout -b x",
+                    "git branch -f wt/a HEAD", "git cherry-pick --continue", "git rebase main", "git merge x", "git switch y",
+                    "git stash", "git stash pop", "git update-ref refs/heads/a b", "git clean -fd", "git worktree add ../w",
+                    "bash -c 'git commit -m x'", "FOO=1 git commit", "C:/Git/bin/git.exe commit", "echo $(git commit -m x)", "if true; then git push; fi"):
+            assert denial(call("Bash", command=cmd), env), cmd
+        assert denial(call("PowerShell", command="git commit -m x; echo done"), env)
+        for cmd in ("git status --porcelain", "git diff HEAD", "git log -3 --oneline", "git show HEAD:a.txt", "git add a.txt",
+                    "git merge-base --is-ancestor a b", "git rev-parse HEAD", "git branch --show-current", "git branch -a",
+                    "git checkout -- a.txt", "git reset -- a.txt", "git reset HEAD -- a.txt", "git restore a.txt", "git stash list",
+                    "git worktree list", "git clean -n", "git grep commit", "git -C sub log", "git --no-pager log",
+                    "grep -rn 'git commit' docs", 'echo "git push"', "rg 'git commit' .", "git log --grep=commit",
+                    "python x/wf2.py test --class X"):
+            assert not denial(call("Bash", command=cmd), env), cmd
+        assert not denial(call("Bash", command=r"Get-Content C:\Repos\x.txt -TotalCount 5; git status"), env)
         for name in ("shot.png", "SHOT.JPG", "r.trx", "d.PDF"):
             with open(os.path.join(td, name), "w", encoding="utf-8") as f:
                 f.write("x\n" * 400)
