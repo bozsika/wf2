@@ -23,6 +23,7 @@ available (the shell they are written for), else the platform shell. Replaces on
 tool round-trip per command -- each of which re-sends the caller's whole context --
 with a single call. Python 3 stdlib only. JSON on stdout."""
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -39,9 +40,10 @@ STAGE_KEY = {"full": "verify_commands", "quick": "verify_quick_commands",
 
 def find_bash():
     """The bash for configured commands. From PowerShell the PATH lookup finds the WSL launcher in
-    System32, which knows none of this machine's tools; Git for Windows carries the right one."""
+    System32 or WindowsApps, which knows none of this machine's tools; Git for Windows carries the
+    right one."""
     found = shutil.which("bash")
-    if os.name != "nt" or (found and "system32" not in found.lower()):
+    if os.name != "nt" or (found and not any(alias in found.lower() for alias in ("system32", "windowsapps"))):
         return found
     r = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
     d = r.stdout.strip()
@@ -51,6 +53,10 @@ def find_bash():
             return candidate
         d = os.path.dirname(d)
     return found
+
+
+# Context manager entered with a command's pid while it runs; the wf2 driver records it on its locks.
+track_child = contextlib.nullcontext
 
 
 def run_cmd(cmd, log_path, cwd=None):
@@ -64,11 +70,14 @@ def run_cmd(cmd, log_path, cwd=None):
         kw = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL, "cwd": cwd}
         if os.name == "nt":
             kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-        if bash:
-            r = subprocess.run([bash, "-c", cmd], **kw)
-        else:
-            r = subprocess.run(cmd, shell=True, **kw)
-        return {"cmd": cmd, "exit": r.returncode,
+        p = subprocess.Popen([bash, "-c", cmd] if bash else cmd, shell=not bash, **kw)
+        try:
+            with track_child(p.pid):
+                code = p.wait()
+        except BaseException:
+            p.kill()
+            raise
+        return {"cmd": cmd, "exit": code,
                 "seconds": round(time.monotonic() - t0, 1)}
 
 
@@ -129,14 +138,50 @@ def _alive(pid):
         return False
 
 
-def _kill_tree(pid):
+def proc_stamp(pid):
+    """A running process's identity: its pid plus creation time, so a reused pid does not match.
+    None when no such process runs."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32")
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            code = wintypes.DWORD()
+            times = [wintypes.FILETIME() for _ in range(4)]
+            k.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            k.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+            if not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+                return None
+            if not k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+                return None
+            return "%d.%d" % (times[0].dwHighDateTime, times[0].dwLowDateTime)
+        finally:
+            k.CloseHandle.argtypes = (wintypes.HANDLE,)
+            k.CloseHandle(h)
+    try:
+        with open("/proc/%d/stat" % pid, encoding="ascii", errors="replace") as f:
+            fields = f.read().rpartition(")")[2].split()
+        return None if fields[0] == "Z" else fields[19]
+    except (OSError, IndexError):
+        pass
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def _kill_tree(pid, hard=False):
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=0x08000000)  # CREATE_NO_WINDOW
     else:
         import signal
         try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            os.killpg(os.getpgid(pid), signal.SIGKILL if hard else signal.SIGTERM)
         except OSError:
             pass
 

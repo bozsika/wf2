@@ -28,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -45,8 +46,12 @@ CONFIG = ".claude/wf/config.json"
 LESSONS = ".claude/wf/lessons.jsonl"
 TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash", "PowerShell", "LSP", "Agent"]
 BUILD_CMD = re.compile(r"\bdotnet\s+build\b")
-CHANGED_ARGS_LIMIT = 20000
-STRIP_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_AGENT_SDK_VERSION", "ANTHROPIC_API_KEY")
+CHANGED_ARGS_LIMIT = 20000  # Under Windows' 32 KB command line, with room for the runner's own words.
+# Credentials outranking the subscription login would bill the workers elsewhere.
+BILLING_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID")
+STRIP_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_AGENT_SDK_VERSION") + BILLING_ENV
+HIDDEN = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
+AGENT_KILL_WAIT_S = 5
 DEFAULTS = {
     "claude_cmd": None,
     "permission_mode": "auto",
@@ -140,12 +145,33 @@ def worker_env(extra):
     return env
 
 
+def setting_sources(cwd=None):
+    """The `--setting-sources` value leaving out each settings file that sets `apiKeyHelper` or a
+    billing variable, or None when none does. A settings file cannot be stripped like the environment,
+    and whether a higher level can null the key is undocumented; leaving the file out is documented."""
+    files = {"user": os.path.expanduser("~/.claude/settings.json"),
+             "project": os.path.join(cwd or ".", ".claude", "settings.json"),
+             "local": os.path.join(cwd or ".", ".claude", "settings.local.json")}
+    keep = []
+    for source, path in files.items():
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            keep.append(source)
+            continue
+        env = data.get("env") or {}
+        if "apiKeyHelper" not in data and not any(k in env for k in BILLING_ENV):
+            keep.append(source)
+    return ",".join(keep) if len(keep) < len(files) else None
+
+
 # ---------------------------------------------------------------- locks
 LOCK_BYTE = 1 << 30  # Windows locks are mandatory: past EOF, so the pid at the start stays readable.
 
 
 def lock_dir():
-    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
+    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True, **HIDDEN).stdout.strip()
     path = os.path.abspath(os.path.join(common or ".", "wf2-locks"))
     os.makedirs(path, exist_ok=True)
     return path
@@ -172,44 +198,134 @@ def _open_lock(path):
     return os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
 
 
+_this_thread = threading.local()
+
+
+def _write_holder(entry):
+    """First line the holder's pid, then one `pid stamp` per child running under this lock."""
+    fd = entry["fd"]
+    os.lseek(fd, 0, 0)
+    os.ftruncate(fd, 0)
+    os.write(fd, "\n".join([str(os.getpid())] + ["%d %s" % kv for kv in entry["kids"].items()]).encode())
+
+
+def _orphans(fd):
+    """Children a dead holder recorded on this lock file that still run. Read with the OS lock taken:
+    only a holder that died leaves records behind, and its work is still going while they live."""
+    os.lseek(fd, 0, 0)
+    lines = os.read(fd, 65536).decode("ascii", "replace").splitlines()
+    pids = []
+    for ln in lines[1:]:
+        pid, _, stamp = ln.partition(" ")
+        if pid.isdigit() and wf_verify.proc_stamp(int(pid)) == stamp:
+            pids.append(int(pid))
+    return pids
+
+
 @contextlib.contextmanager
 def lock(name, poll_s=None):
     """A named lock shared by every worktree of the repo, in the common git dir. Yields the seconds
     spent waiting. While it waits it holds a `<name>.wait.*` marker, which is how a sweep sees a queue.
-    The lock file names its holder's pid while held; it only ever serves as the thing locked."""
+    The lock file names its holder's pid and running children while held; a dead holder's live child
+    keeps the lock taken until it exits."""
     poll_s = poll_seconds() if poll_s is None else poll_s
     fd = _open_lock(os.path.join(lock_dir(), name + ".lock"))
     t0 = time.monotonic()
     marker = None
+    stack = _this_thread.__dict__.setdefault("held", [])
+    entry = None
     try:
         while True:
             try:
                 _os_lock(fd)
                 break
             except OSError:
-                if marker is None:
-                    marker = _queue_marker(name)
+                marker = marker or _queue_marker(name)
                 time.sleep(poll_s)
-        os.lseek(fd, 0, 0)
-        os.ftruncate(fd, 0)
-        os.write(fd, str(os.getpid()).encode())
+        while _orphans(fd):
+            marker = marker or _queue_marker(name)
+            time.sleep(poll_s)
+        entry = {"fd": fd, "kids": {}}
+        _write_holder(entry)
+        stack.append(entry)
         waited = round(time.monotonic() - t0, 1)
         if marker:
             _drop_marker(marker)
             marker = None
         yield waited
     finally:
+        if entry in stack:
+            stack.remove(entry)
         if marker:
             _drop_marker(marker)
-        with contextlib.suppress(OSError):
-            os.ftruncate(fd, 0)
+        if entry:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, 0)
         os.close(fd)
 
 
+@contextlib.contextmanager
+def track_child(pid):
+    """Record `pid` on every lock this thread holds for as long as the block runs: a killed holder's
+    child may outlive it, and the work it does is what the lock protects."""
+    entries = list(_this_thread.__dict__.get("held", ()))
+    stamp = wf_verify.proc_stamp(pid)
+    for entry in entries if stamp else ():
+        entry["kids"][pid] = stamp
+        _write_holder(entry)
+    try:
+        yield
+    finally:
+        for entry in entries if stamp else ():
+            del entry["kids"][pid]
+            _write_holder(entry)
+
+
+wf_verify.track_child = track_child
+
+
+@contextlib.contextmanager
+def claim(names):
+    """Take the named locks for the block without waiting, in one process-lifetime hold that outlasts
+    any child. Yields the first name someone else holds, with none of them kept, or None."""
+    fds, busy = [], None
+    for name in names:
+        fd = _open_lock(os.path.join(lock_dir(), name + ".lock"))
+        try:
+            _os_lock(fd)
+            fds.append(fd)
+        except OSError:
+            os.close(fd)
+            busy = name
+            break
+    if busy:
+        while fds:
+            os.close(fds.pop())
+    try:
+        yield busy
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def lock_pids(name):
+    """Every pid the named lock's file records, for a message naming what a wait is on."""
+    with contextlib.suppress(OSError):
+        with open(os.path.join(lock_dir(), name + ".lock"), encoding="ascii", errors="replace") as f:
+            return [int(ln.split()[0]) for ln in f.read().splitlines() if ln.split() and ln.split()[0].isdigit()]
+    return []
+
+
 def _queue_marker(name):
+    """The waiter's marker, or None for now: `queued` probes a marker by locking it, and one probing
+    right after the create takes the lock first. The waiter's next poll tries again."""
     path = os.path.join(lock_dir(), "%s.wait.%d.%d" % (name, os.getpid(), threading.get_ident()))
     fd = _open_lock(path)
-    _os_lock(fd)
+    try:
+        _os_lock(fd)
+    except OSError:
+        os.close(fd)
+        return None
     return fd, path
 
 
@@ -221,14 +337,14 @@ def _drop_marker(marker):
 
 
 def held(name):
-    """Whether a live process holds the named lock right now."""
+    """Whether a live process holds the named lock right now, or a dead holder's child still runs."""
     path = os.path.join(lock_dir(), name + ".lock")
     if not os.path.exists(path):
         return False
     fd = _open_lock(path)
     try:
         _os_lock(fd)
-        return False
+        return bool(_orphans(fd))
     except OSError:
         return True
     finally:
@@ -294,6 +410,35 @@ def find_transcript(session_id):
     return hits[0] if hits else None
 
 
+def agent_process(argv, prompt, raw_path, env, cwd, timeout):
+    """Run one agent to its exit or its hard limit; (exit code, stderr), -1 and "timeout" at the limit,
+    with its process tree killed. Files instead of pipes: a grandchild that outlives the agent cannot
+    hold the driver on a pipe it inherited."""
+    kw = dict(HIDDEN) if os.name == "nt" else {"start_new_session": True}
+    with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stderr, open(raw_path, "wb") as stdout:
+        stdin.write(prompt.encode("utf-8"))
+        stdin.seek(0)
+        p = subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=stderr, env=env, cwd=cwd, **kw)
+        try:
+            with track_child(p.pid):
+                try:
+                    code, err = p.wait(timeout=timeout), None
+                except subprocess.TimeoutExpired:
+                    wf_verify._kill_tree(p.pid)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=AGENT_KILL_WAIT_S)
+                    code, err = -1, "timeout"
+                    wf_verify._kill_tree(p.pid, hard=True)
+                    p.kill()
+        except BaseException:
+            wf_verify._kill_tree(p.pid, hard=True)
+            raise
+        if err is None:
+            stderr.seek(0)
+            err = stderr.read().decode("utf-8", "replace")
+    return code, err
+
+
 def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, phase=None, attempt=1, cwd=None):
     """One `claude -p` session. Returns result text plus usage; `capped` when the soft cap fired
     or the ceiling ended it. Recorded on the phase's manifest record. `cwd` is the checkout it works in."""
@@ -305,8 +450,11 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     ceiling = (cap * 2 if cap else cfg["uncapped_ceiling"]) + transcript_before
     argv = claude_cmd(cfg) + ["-p", "--output-format", "json", "--model", agent["model"],
                               "--effort", agent["effort"], "--permission-mode", cfg["permission_mode"],
-                              "--settings", settings_file(run_dir), "--max-turns", str(ceiling),
-                              "--allowedTools"] + TOOLS
+                              "--settings", settings_file(run_dir), "--max-turns", str(ceiling)]
+    sources = setting_sources(cwd)
+    if sources is not None:
+        argv += ["--setting-sources", sources]
+    argv += ["--allowedTools"] + TOOLS
     if resume:
         argv += ["--resume", resume]
     env = worker_env({"WF2_RUN": os.path.abspath(run_dir), "WF2_ROLE": role,
@@ -319,15 +467,11 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     with contextlib.suppress(OSError):
         os.remove(marker)
     t0 = time.monotonic()
-    try:
-        r = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                           env=env, timeout=cfg["agent_timeout_s"], cwd=cwd)
-        raw, code, err = r.stdout, r.returncode, r.stderr
-    except subprocess.TimeoutExpired as e:
-        raw, code, err = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), -1, "timeout"
     seq = len(glob.glob(os.path.join(run_dir, "agent-%s-*.json" % role))) + 1
-    with open(os.path.join(run_dir, "agent-%s-%d.json" % (role, seq)), "w", encoding="utf-8") as f:
-        f.write(raw or "")
+    raw_path = os.path.join(run_dir, "agent-%s-%d.json" % (role, seq))
+    code, err = agent_process(argv, prompt, raw_path, env, cwd, cfg["agent_timeout_s"])
+    with open(raw_path, encoding="utf-8", errors="replace") as f:
+        raw = f.read()
     try:
         out = json.loads(raw)
     except (ValueError, TypeError):
