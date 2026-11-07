@@ -75,13 +75,13 @@ DEFAULTS = {
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
     "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
-             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None},
+             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": []},
     "test": {"build": None, "run": None},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that
     # matches the `move_from` regex, so a repeat or a ticket a human advanced stays put. Both or neither.
-    "ticket": {"transition": None, "comment_instruction": None, "state": None, "move_from": None},
+    "ticket": {"transition": None, "comment_instruction": None, "state": None, "move_from": None, "timeout_s": 300},
     "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
     "path_triggers": True,
     "tier": {"large_extract_bytes": 15000, "large_criteria": 12},
@@ -442,6 +442,16 @@ def agent_process(argv, prompt, raw_path, env, cwd, timeout):
     return code, err
 
 
+def agent_json(raw):
+    """The agent's result object. A straggler holding the output file may append after it; the first
+    JSON value is the agent's."""
+    try:
+        out, _ = json.JSONDecoder().raw_decode(raw.lstrip())
+    except ValueError:
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
 def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, phase=None, attempt=1, cwd=None):
     """One `claude -p` session. Returns result text plus usage; `capped` when the soft cap fired
     or the ceiling ended it. Recorded on the phase's manifest record. `cwd` is the checkout it works in."""
@@ -475,10 +485,7 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     code, err = agent_process(argv, prompt, raw_path, env, cwd, cfg["agent_timeout_s"])
     with open(raw_path, encoding="utf-8", errors="replace") as f:
         raw = f.read()
-    try:
-        out = json.loads(raw)
-    except (ValueError, TypeError):
-        out = {}
+    out = agent_json(raw)
     session = out.get("session_id") or resume
     subtype = out.get("subtype")
     usage = {}
@@ -1014,8 +1021,14 @@ def step_fix(cfg, run_dir, st):
     ret = parse_return(res["result"])
     status = "pass" if ret["status"] == "DONE" and not res["capped"] else "fail"
     mf("phase-end", "--run-dir", run_dir, "--phase", "fix", "--attempt", str(attempt), "--status", status)
+    if res["capped"]:
+        raise Stop("capped", "the fix agent hit its budget after %s rounds; the diff is kept and the gate has not seen it. "
+                   "Continue with `wf2.py resume %s`." % (res.get("rounds"), run_dir))
     if ret["status"] == "BLOCKED":
         raise Stop("waiting_user", "BLOCKED: %s" % ret["question"])
+    if ret["status"] != "DONE" or res["exit"] != 0:
+        raise Stop("capped", "the fix agent returned no DONE (%s, exit %s): %s; the diff is kept. Continue with `wf2.py resume %s`."
+                   % (res.get("subtype"), res.get("exit"), (res["result"] or res["stderr"])[:300], run_dir))
     if file_hashes(list(guarded)) != guarded:
         raise Stop("capped", "the fix agent changed a test the reviewer edited; the diff is kept for inspection")
     st["step"] = "gate"
@@ -1189,6 +1202,8 @@ def step_close(cfg, run_dir, st, report):
         if cfg["archive_dir"]:
             out = json.loads(_capture(wf_manifest.main, ["archive", "--run-dir", run_dir, "--archive-dir", cfg["archive_dir"], "--keep", *kept]))
             record_path = out["archived"]
+            if out.get("left"):
+                report["left"] = out["left"]
         wf_tree.git("add", "--", record_path)
         message = os.path.join(record_path, "commit-message.txt")
         with open(message, "w", encoding="utf-8") as f:
@@ -1211,13 +1226,15 @@ COMMENT_RETRY = ("\n\nAn earlier attempt at this comment was cut off and may hav
                  "first; post only what is not there yet, and report that plainly when nothing is left to post.")
 
 
-def ticket_shell(cmd):
-    """(exit code, stdout, stderr) of a configured ticket command."""
-    p = subprocess.Popen([wf_verify.find_bash() or "bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, encoding="utf-8", errors="replace", **HIDDEN)
-    with track_child(p.pid):
-        out, err = p.communicate()
-    return p.returncode, out, err
+def ticket_shell(cmd, timeout=None):
+    """(exit code, stdout, stderr) of a configured ticket command. Output goes to a file, not a pipe,
+    and the whole process tree dies at `timeout`: a call hung on the tracker cannot hold the caller."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        raw = os.path.join(td, "stdout")
+        code, err = agent_process([wf_verify.find_bash() or "bash", "-c", cmd], "", raw, None, None, timeout)
+        with open(raw, encoding="utf-8", errors="replace") as f:
+            out = f.read()
+    return code, out, ("timed out after %ss" % timeout if err == "timeout" else err)
 
 
 class TicketJournal:
@@ -1243,12 +1260,12 @@ class TicketJournal:
 
 def move_ticket(t, tid, journal):
     """One ticket's transition, its report line. With `state` and `move_from` the tracker decides
-    whether a repeat is due; without them a call cut off mid-way counts as made."""
+    whether a repeat is due; without them a call cut off mid-way or exited non-zero counts as made."""
     step = journal.get(tid)
     if step.get("state") == "done":
         return step["line"]
     if t.get("state") and t.get("move_from"):
-        code, out, err = ticket_shell(t["state"].format(id=tid))
+        code, out, err = ticket_shell(t["state"].format(id=tid), t["timeout_s"])
         current = (out.strip().splitlines() or [""])[-1].strip()
         if code != 0 or not current:
             return "FAILED: %s state read: %s" % (tid, (err or out).strip()[:200])
@@ -1256,12 +1273,12 @@ def move_ticket(t, tid, journal):
             line = "%s: left at %s" % (tid, current[:160])
             journal.note(tid, "done", line)
             return line
-    elif step.get("state") == "intent":
-        line = "%s: a call cut off earlier may have moved it; not repeated, check it by hand" % tid
+    elif step.get("state") in ("intent", "failed"):
+        line = "%s: a call cut off or failed earlier may have moved it; not repeated, check it by hand" % tid
         journal.note(tid, "done", line)
         return line
     journal.note(tid, "intent")
-    code, out, err = ticket_shell(t["transition"].format(id=tid))
+    code, out, err = ticket_shell(t["transition"].format(id=tid), t["timeout_s"])
     if code != 0:
         journal.note(tid, "failed")
         return "FAILED: %s transition: %s" % (tid, err.strip()[:200])
@@ -1339,6 +1356,8 @@ def print_report(run_dir, st, report, stopped=None):
     if report.get("commit"):
         print("Commit: %s" % report["commit"])
     print("Tracker: %s" % ("; ".join(report.get("tracker") or []) or "untouched"))
+    if report.get("left"):
+        print("Left in the run dir, held open by a process that outlived the agent: %s" % "; ".join(report["left"][:8]))
     stats = agent_stats(report.get("record") or run_dir)
     if stats:
         print("Agents: %s" % " | ".join(stats))
@@ -1716,6 +1735,22 @@ def selftest():
             }, no_commit=True)
             run_dir = [d for d in glob.glob(".claude/wf/runs/*") if os.path.isdir(d)][0]
             assert code == 2 and load_state(run_dir)["findings_file"].endswith("findings-2.json")
+
+            # A fix pass that hit its budget, or returned no DONE, never reaches the gate and close
+            # even though its partial edit would turn the gate green.
+            for name, fix in (("S5c", {"write": {"product.txt": "good\n"}, "subtype": "error_max_turns", "result": "DONE\nfixed"}),
+                              ("S5d", {"write": {"product.txt": "good\n"}, "result": "I did some things"})):
+                clean()
+                code = run(name + ".md", "# T\n## Issue\ni\n## Success criteria\n- c\n", {
+                    "retrieve": retrieve,
+                    "build": [{"write": {"product.txt": "BAD\n"}, "result": "DONE\nsubject: %s\nP.\n" % name}],
+                    "fix": [fix],
+                }, tier="simple")
+                run_dir = [d for d in glob.glob(".claude/wf/runs/*") if os.path.isdir(d)][0]
+                assert code == 2 and wf_manifest.load(run_dir)["status"] == "capped", name
+                assert [p["phase"] for p in wf_manifest.load(run_dir)["phases"]].count("gate") == 1, "no gate after a failed fix: " + name
+                assert open("product.txt").read() == "good\n", "the diff is kept"
+                assert subprocess.run(["git", "log", "-1", "--format=%s"], capture_output=True, text=True).stdout.strip() == "spec %s.md" % name
 
             # --no-commit leaves the ticket alone; a committed gapped run moves it, and the comment
             # agent's session files stay out of the committed archive.

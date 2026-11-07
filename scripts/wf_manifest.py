@@ -153,6 +153,22 @@ def cmd_setup(a):
     print(json.dumps({"run_dir": norm(run_dir), "id": a.id or slug}))
 
 
+def remove_tree(path, tries=5, pause=0.4):
+    """Delete a directory a straggler process may still hold a file in. Retries, then deletes what it
+    can; returns the files left behind, empty when the directory is gone."""
+    for i in range(tries):
+        try:
+            shutil.rmtree(path)
+            return []
+        except OSError:
+            if i < tries - 1:
+                time.sleep(pause)
+    shutil.rmtree(path, ignore_errors=True)
+    if not os.path.exists(path):
+        return []
+    return [norm(os.path.join(r, n)) for r, _d, names in os.walk(path) for n in names] or [norm(path)]
+
+
 def cmd_archive(a):
     """Move the run's written record (*.md, findings-*.json + manifest.json at every
     depth) to <archive-dir>/<slug>/, then delete the rest -- probe output and logs are
@@ -181,8 +197,8 @@ def cmd_archive(a):
         elif os.path.isfile(src):
             os.makedirs(os.path.dirname(out), exist_ok=True)
             shutil.copy2(src, out)
-    shutil.rmtree(a.run_dir)
-    print(json.dumps({"archived": norm(dest)}))
+    left = remove_tree(a.run_dir)
+    print(json.dumps({"archived": norm(dest), "left": left}))
 
 
 def cmd_phase_start(a):
