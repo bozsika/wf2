@@ -31,6 +31,8 @@ RAW_COMMANDS = [
      "raw dotnet build/test bypasses build.lock: use the wf2 test command from your prompt"),
     (re.compile(r"\bwf_verify\.py\b|\bwf\.mjs\s+test-(scoped|parallel)\b"),
      "the driver runs the gate after you return; use the wf2 test command for your own tests"),
+    (re.compile(r"\bwf\.mjs\s+test(?![\w-])(?!.*--(?:no-build|print-filters)\b)"),
+     "wf.mjs test without --no-build builds outside build.lock: use `wf2.py test` from your prompt"),
 ]
 GIT_REFUSED = ("the driver commits and moves this branch: leave your change in the tree and return. `git %s` is refused; "
                "reads, `git add` and restoring a path are not")
@@ -340,6 +342,11 @@ def selftest():
         assert denial(call("PowerShell", command="dotnet test x --filter y"), env)
         assert denial(call("Bash", command="node tools/workflow/wf.mjs test-scoped"), env)
         assert denial(call("Bash", command="python x/wf_verify.py --detach"), env)
+        assert denial(call("Bash", command="node tools/workflow/wf.mjs test --class X"), env)
+        assert "wf2.py test" in denial(call("Bash", command="node tools/workflow/wf.mjs test"), env)
+        assert not denial(call("Bash", command="node tools/workflow/wf.mjs test --no-build --class X"), env)
+        assert not denial(call("Bash", command="node tools/workflow/wf.mjs test --print-filters"), env)
+        assert not denial(call("Bash", command="python x/wf2.py build-host"), env)
         assert not denial(call("Bash", command="python x/wf2.py test --class X"), env)
         assert denial(call("Bash", command="cat %s" % long_file.replace("\\", "/")), env)
         assert not denial(call("Bash", command="cat %s" % short_file.replace("\\", "/")), env)
@@ -434,7 +441,7 @@ def selftest():
         warn = outs[4]["hookSpecificOutput"]
         assert "permissionDecision" not in warn and "capture #5" in warn["additionalContext"]
         assert pre(cap(agent="a9"), env) is None, "counted per agent"
-        assert pre(cap("PowerShell", cmd="node tools/workflow/wf.mjs test"), env) is None
+        assert pre(cap("PowerShell", cmd="node tools/workflow/wf.mjs test --no-build"), env) is None
         assert all(pre(cap("PowerShell", agent="b"), env) is None for _ in range(4))
         assert pre(cap("PowerShell", agent="b"), env), "PowerShell counts too"
 

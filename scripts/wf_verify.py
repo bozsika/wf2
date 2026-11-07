@@ -59,7 +59,7 @@ def find_bash():
 track_child = contextlib.nullcontext
 
 
-def run_cmd(cmd, log_path, cwd=None):
+def run_cmd(cmd, log_path, cwd=None, env=None):
     bash = find_bash()
     with open(log_path, "a", encoding="utf-8") as log:
         log.write("=== %s\n" % cmd)
@@ -68,6 +68,8 @@ def run_cmd(cmd, log_path, cwd=None):
         # A detached sweep has no console, so each child would otherwise allocate a
         # visible one and steal focus; CREATE_NO_WINDOW keeps the whole chain headless.
         kw = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL, "cwd": cwd}
+        if env:
+            kw["env"] = dict(os.environ, **env)
         if os.name == "nt":
             kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         p = subprocess.Popen([bash, "-c", cmd] if bash else cmd, shell=not bash, **kw)

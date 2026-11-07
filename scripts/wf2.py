@@ -8,6 +8,7 @@
   wf2.py slot add <path>       seed a worktree as a slot
   wf2.py test [--class C]...   an agent's inner loop: build under build.lock, run the tree's
                                changed test classes and the named ones
+  wf2.py build-host            build the host project under build.lock (config test.host_build)
   wf2.py gate [--changed f]... [--class C]...   the proportional gate
   wf2.py sweep                 the full regression sweep, smoke first
   wf2.py ticket <record> --ids I... [--journal F] [--hold L]   transition tickets and post the gap
@@ -76,7 +77,7 @@ DEFAULTS = {
     "brief": {"command": None, "max_bytes": 50000},
     "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
              "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": []},
-    "test": {"build": None, "run": None},
+    "test": {"build": None, "run": None, "host_build": None},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that
@@ -662,6 +663,7 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
     open(log, "w", encoding="utf-8").close()
     t0 = time.monotonic()
     results, ok, wait = [], True, 0.0
+    env = {"WF2_RUN": os.path.abspath(run_dir)}
     if drive and not os.path.exists(os.path.join(run_dir, "drive-spec.json")):
         return {"pass": False, "failed": "drive", "results": [], "log": log, "queue_wait_s": 0, "wall_s": 0,
                 "reason": "the spec marks a browser-only symptom and the run left no drive-spec.json"}
@@ -672,9 +674,9 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
                 if kind == "build":
                     with lock("build") as w:
                         wait += w
-                        res = wf_verify.run_cmd(cmd, log)
+                        res = wf_verify.run_cmd(cmd, log, env=env)
                 else:
-                    res = wf_verify.run_cmd(cmd, log)
+                    res = wf_verify.run_cmd(cmd, log, env=env)
                 res["kind"] = kind
                 results.append(res)
                 if res["exit"] != 0:
@@ -682,7 +684,7 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
                     break
         finally:
             for cmd in cfg["gate"]["teardown"]:
-                wf_verify.run_cmd(cmd, log)
+                wf_verify.run_cmd(cmd, log, env=env)
     failed = next((r["kind"] for r in results if r["exit"] != 0), None)
     return {"pass": ok, "failed": failed, "results": results, "log": log,
             "queue_wait_s": round(wait, 1), "wall_s": round(time.monotonic() - t0)}
@@ -758,6 +760,16 @@ def diffstat(paths):
 
 def test_command():
     return 'python "%s" test (foreground Bash call, 600000 ms timeout)' % os.path.join(SCRIPTS, "wf2.py").replace("\\", "/")
+
+
+def host_build_note(cfg):
+    """The prompt line telling a build agent how to rebuild the host before a drive; empty when
+    the project configures no host build."""
+    if not cfg["test"]["host_build"]:
+        return ""
+    return ('- **Before a drive** that follows a product edit, run `python "%s" build-host` (foreground, '
+            "600000 ms timeout): the test build leaves the host binaries stale."
+            % os.path.join(SCRIPTS, "wf2.py").replace("\\", "/"))
 
 
 # ---------------------------------------------------------------- steps
@@ -902,7 +914,8 @@ def step_build(cfg, run_dir, st):
     drive = ("- **Reproduction drive (required).** Before touching product code author `%s/drive-spec.json`, "
              "run `node tools/workflow/wf.mjs capture --spec %s/drive-spec.json --out %s/drive --drive` foreground; "
              "re-run it green after the fix.") % (run_dir, run_dir, run_dir) if st["drive"] else ""
-    prompt = prompt_text("build.md", brief="%s/brief.md" % run_dir, test=test_command(), drive=drive)
+    prompt = prompt_text("build.md", brief="%s/brief.md" % run_dir, test=test_command(), drive=drive,
+                         host=host_build_note(cfg))
     attempt = st["build"].get("attempt", 0) + 1
     st["build"]["attempt"] = attempt
     mf("phase-start", "--run-dir", run_dir, "--phase", "build", "--attempt", str(attempt), "--agent", "build")
@@ -1440,6 +1453,23 @@ def cmd_test(cfg, a):
     return res["exit"]
 
 
+def cmd_build_host(cfg, a):
+    """Build the host project under build.lock, for a drive that must serve current product code."""
+    cmd = cfg["test"]["host_build"]
+    if not cmd:
+        print("wf2 build-host: test.host_build is not configured")
+        return 1
+    log = os.path.join(os.environ.get("WF2_RUN") or ".", "last-host-build.log")
+    open(log, "w", encoding="utf-8").close()
+    with lock("build"):
+        res = wf_verify.run_cmd(cmd, log)
+    if res["exit"] != 0:
+        errors = [ln for ln in log_tail(log, 400).splitlines() if ": error " in ln]
+        print("\n".join(dict.fromkeys(errors)) or log_tail(log, 30))
+    print("wf2 build-host: %s in %ss; log %s" % ("failed" if res["exit"] else "built", res["seconds"], log))
+    return res["exit"]
+
+
 def cmd_gate(cfg, a):
     os.makedirs(".claude/wf", exist_ok=True)
     changed = list(a.changed)
@@ -1843,6 +1873,28 @@ def selftest():
                 wf_verify.run_cmd = real_run
             assert seen == [("dotnet build a", ["build.lock", "gate.lock", "sweep.lock"]),
                             ("echo tests", ["gate.lock", "sweep.lock"])], seen
+
+            # Gate commands see the run dir as WF2_RUN.
+            probe = 'case "$WF2_RUN" in /*|?:*) ;; *) exit 1;; esac; test "$(basename "$WF2_RUN")" = wf'
+            gate_env = merged(cfg, {"gate": {"always": [], "build": None, "by_path": [], "teardown": [], "tests": probe}})
+            assert run_gate(gate_env, [], run_dir=".claude/wf")["pass"], "gate commands get WF2_RUN"
+
+            # build-host runs the configured command under build.lock; unconfigured is a refusal.
+            hb = merged(cfg, {"test": {"host_build": "dotnet build host"}})
+            real_run, seen = wf_verify.run_cmd, []
+
+            def spy_host(cmd, log, **kw):
+                seen.append((cmd, held_locks()))
+                return {"cmd": cmd, "exit": 0, "seconds": 0}
+            wf_verify.run_cmd = spy_host
+            try:
+                with contextlib.redirect_stdout(open(os.devnull, "w")):
+                    assert cmd_build_host(hb, None) == 0
+                    assert cmd_build_host(cfg, None) == 1 and len(seen) == 1
+            finally:
+                wf_verify.run_cmd = real_run
+            assert seen == [("dotnet build host", ["build.lock"])], seen
+            assert "build-host" in host_build_note(hb) and host_build_note(cfg) == ""
         finally:
             os.environ.pop("FAKE_SCRIPT", None)
             os.chdir(cwd)
@@ -1874,6 +1926,7 @@ def main(argv=None):
     p.add_argument("--hold", help="named lock to hold for the whole run")
     p = sub.add_parser("test")
     p.add_argument("--class", dest="cls", action="append", default=[])
+    sub.add_parser("build-host")
     p = sub.add_parser("gate")
     p.add_argument("--changed", nargs="*", default=[])
     p.add_argument("--class", dest="cls", action="append", default=[])
@@ -1892,7 +1945,7 @@ def main(argv=None):
     wf2_batch.add_parsers(sub)
     a = ap.parse_args(argv)
     cfg = load_config()
-    handler = {"run": cmd_run, "resume": cmd_resume, "test": cmd_test, "gate": cmd_gate,
+    handler = {"run": cmd_run, "resume": cmd_resume, "test": cmd_test, "build-host": cmd_build_host, "gate": cmd_gate,
                "sweep": cmd_sweep, "writeback": cmd_writeback, "ticket": cmd_ticket,
                "queue": wf2_batch.cmd_queue, "epic": wf2_batch.cmd_epic, "slot": wf2_batch.cmd_slot}[a.cmd]
     if getattr(a, "hold", None):

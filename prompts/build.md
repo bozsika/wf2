@@ -25,6 +25,7 @@ leaves out: read the range a criterion needs, never the whole spec.
 - **Browser drive.** Only for a spec-marked browser symptom or a UI behaviour no test can decide.
   Put every probe in one drive spec and run it once; the hook warns at the fifth `capture`.
 {drive}
+{host}
 - Build only what the spec requires; reuse before writing new; smallest working diff.
 - Do not commit, and do not touch the ticket. The driver does both.
 
