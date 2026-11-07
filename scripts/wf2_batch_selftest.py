@@ -254,7 +254,7 @@ def wait_for(cond, what, seconds=120):
         try:
             if cond():
                 return
-        except (OSError, IndexError, StopIteration):
+        except (OSError, IndexError, KeyError, StopIteration):
             pass
         assert time.time() - t0 < seconds, "timed out waiting for " + what
         time.sleep(0.05)
@@ -1004,7 +1004,8 @@ def test_gate_dirt_refused(td):
 
 def test_waiting_on_merge(td):
     """A slot whose built run waits its turn to merge is still owned: a second batch cannot move it,
-    and dirt there stops the merge and every later resume before any file is touched."""
+    and dirt there stops the merge and every later resume before any file is touched. An idle slot,
+    clean and on the integration branch, is owned too."""
     review = '```json\n{"findings": []}\n```'
     script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")], "review": [{"mark": "in-review", "wait": ["go-1"], "result": review}]},
               "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b", wait=["in-review"])]},
@@ -1021,8 +1022,7 @@ def test_waiting_on_merge(td):
     assert repo.sub(m, "HER-1")["slot"] == "slot-a" and repo.sub(m, "HER-2")["status"] == "merging", m["subtasks"]
     head = repo.slot_head(0)
     r = repo.driver("queue", "HER-3", "--slots", "1", "--tier", "simple", "--no-sweep")
-    assert r.returncode == 2 and "in use by another driver" in r.stdout, r.stdout + r.stderr
-    assert repo.slot_head(0) == head, "a second batch moved a slot the first owns"
+    assert r.returncode == 2 and repo.slot_head(0) == head, "a second batch moved a slot the first owns: " + r.stdout
     stray = os.path.join(repo.slot_paths[0], "waiting-stray.txt")
     with open(stray, "w") as f:
         f.write("x")
@@ -1039,6 +1039,22 @@ def test_waiting_on_merge(td):
     r = repo.driver("resume", repo.batch_dir())
     assert r.returncode == 0, r.stdout + r.stderr
     assert sorted(repo.tickets()) == ["HER-1", "HER-2"] and repo.has("a.txt")
+
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b", wait=["go-2"])]},
+              "HER-3": {"build": [build({"c.txt": "c\n"}, "Add c")]}}
+    repo2 = Repo(td, "idleowned", script, slots=2)
+    for t in ("HER-1", "HER-2", "HER-3"):
+        repo2.spec(t)
+    driver = repo2.spawn("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: repo2.sub(repo2.manifest(), "HER-1")["status"] == "closed", "HER-1 closed, its slot idle")
+    assert repo2.sub(repo2.manifest(), "HER-1")["slot"] == "slot-a"
+    r = repo2.driver("queue", "HER-3", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and "slot slot-a is in use by another driver" in r.stdout, r.stdout + r.stderr
+    assert not repo2.has("c.txt")
+    repo2.touch("go-2")
+    output = driver.communicate(timeout=120)[0]
+    driver.stdout.close()
+    assert driver.returncode == 0, output
 
 
 def test_epic_dirty_resume(td):
@@ -1106,7 +1122,7 @@ def test_epic_gate_dirt(td):
     resumed_output = resumed.communicate(timeout=180)[0]
     resumed.stdout.close()
     assert resumed.returncode == 2 and "epic-stray.txt" in resumed_output, resumed_output
-    assert repo.tickets() == [], "a ticket moved on a final gate whose tree was not the tip"
+    assert repo.tickets() == [] and repo.manifest("HER-9")["batch"]["stage"] == "waves", "a final gate on a tree that is not the tip counted"
     os.remove(stray)
     r = repo.driver("resume", repo.batch_dir("HER-9"))
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1145,7 +1161,7 @@ def test_unmerged_tip_refused(td):
     repo.git("commit", "-q", "--allow-empty", "-m", "a human's work", cwd=slot)
     human = repo.git("rev-parse", "HEAD", cwd=slot)
     r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
-    assert r.returncode == 2 and human[:8] in r.stdout and "wt/slot-a" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 2 and "halted before any ticket" in r.stdout and human[:8] in r.stdout and "wt/slot-a" in r.stdout, r.stdout + r.stderr
     assert repo.git("rev-parse", "wt/slot-a") == human and repo.log() == ["seed"]
     repo.git("branch", "wt/other", human)
     fresh = os.path.join(repo.td, "slot-fresh").replace("\\", "/")
@@ -1316,23 +1332,30 @@ def test_ticket_once(td):
 
 
 def test_ticket_failed(td):
-    """A failed ticket call is no close: not done, exit 2, named in the report, retried by a plain resume."""
-    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
-    repo = Repo(td, "ticketfail", script, slots=1)
-    guarded = 'if ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"' % (repo.td.replace("\\", "/"), repo.events)
-    repo.reconfigure(transition=guarded)
+    """A failed ticket call is no close: not done, exit 2, named in the report, retried by a plain resume
+    with no second merge or gate, also for a commit that was cherry-picked onto the tip."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b", wait=["HER-1.merged"])]}}
+    repo = Repo(td, "ticketfail", script, slots=2)
+    td_fwd = repo.td.replace("\\", "/")
+    repo.reconfigure(transition='if test {id} = HER-2 && ! test -f "%s/tracker-up"; then echo tracker down >&2; exit 1; fi; echo "ticket {id} x" >> "%s"; touch "%s/{id}.merged"'
+                                % (td_fwd, repo.events, td_fwd))
     repo.spec("HER-1")
-    r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
-    assert r.returncode == 2 and "not done" in r.stdout and "FAILED: HER-1 transition: tracker down" in r.stdout, r.stdout + r.stderr
+    repo.spec("HER-2")
+    r = repo.driver("queue", "HER-1", "HER-2", "--slots", "2", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 2 and "not done" in r.stdout and "FAILED: HER-2 transition: tracker down" in r.stdout, r.stdout + r.stderr
     m = repo.manifest()
-    assert repo.sub(m, "HER-1")["status"] == "ticket_failed" and m["status"] != "done" and repo.has("a.txt")
+    sub = repo.sub(m, "HER-2")
+    assert sub["status"] == "ticket_failed" and m["status"] != "done" and repo.has("b.txt"), sub
+    assert sub["merged"] != sub["commit"], "the commit was cherry-picked"
     assert "Continue with: wf2.py resume" in r.stdout
+    smokes = len(repo.smokes())
     r = repo.driver("resume", repo.batch_dir())
-    assert r.returncode == 2 and repo.sub(repo.manifest(), "HER-1")["status"] == "ticket_failed", "still down, still visible"
+    assert r.returncode == 2 and repo.sub(repo.manifest(), "HER-2")["status"] == "ticket_failed", "still down, still visible: " + r.stdout
     repo.touch("tracker-up")
     r = repo.driver("resume", repo.batch_dir())
     assert r.returncode == 0 and "Outcome: done" in r.stdout, r.stdout + r.stderr
-    assert repo.tickets() == ["HER-1"] and repo.sub(repo.manifest(), "HER-1")["status"] == "closed"
+    assert repo.tickets() == ["HER-1", "HER-2"] and repo.sub(repo.manifest(), "HER-2")["status"] == "closed"
+    assert len(repo.smokes()) == smokes and repo.log().count("[HER-2] Add b") == 1, "a merged commit is not merged or gated again"
 
     graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"}]}
     write = {"{run}/subtasks/1/spec.md": "# Part 1\n## Issue\ni\n## Success criteria\n- c\n", "{run}/graph.json": json.dumps(graph)}
