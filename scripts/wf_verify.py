@@ -37,15 +37,31 @@ STAGE_KEY = {"full": "verify_commands", "quick": "verify_quick_commands",
              "final": "verify_final_commands"}
 
 
-def run_cmd(cmd, log_path):
-    bash = shutil.which("bash")
+def find_bash():
+    """The bash for configured commands. From PowerShell the PATH lookup finds the WSL launcher in
+    System32, which knows none of this machine's tools; Git for Windows carries the right one."""
+    found = shutil.which("bash")
+    if os.name != "nt" or (found and "system32" not in found.lower()):
+        return found
+    r = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
+    d = r.stdout.strip()
+    while d and d != os.path.dirname(d):
+        candidate = os.path.join(d, "bin", "bash.exe")
+        if os.path.isfile(candidate):
+            return candidate
+        d = os.path.dirname(d)
+    return found
+
+
+def run_cmd(cmd, log_path, cwd=None):
+    bash = find_bash()
     with open(log_path, "a", encoding="utf-8") as log:
         log.write("=== %s\n" % cmd)
         log.flush()
         t0 = time.monotonic()
         # A detached sweep has no console, so each child would otherwise allocate a
         # visible one and steal focus; CREATE_NO_WINDOW keeps the whole chain headless.
-        kw = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL}
+        kw = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL, "cwd": cwd}
         if os.name == "nt":
             kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         if bash:

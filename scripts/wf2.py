@@ -2,11 +2,15 @@
 """wf2 driver: scripts own bookkeeping and verification, models own judgement.
 
   wf2.py run <spec> [--tier simple|task|large] [--no-review] [--no-commit] [--no-ticket]
-  wf2.py resume <run-dir>      continue a capped or stopped run from its recorded step
+  wf2.py resume <run-dir>      continue a capped or stopped run, a queue or an epic
+  wf2.py queue <tickets...> --slots N    independent tickets in parallel slots
+  wf2.py epic <spec> --slots N           a decomposed spec, wave by wave
+  wf2.py slot add <path>       seed a worktree as a slot
   wf2.py test [--class C]...   an agent's inner loop: build under build.lock, run the tree's
                                changed test classes and the named ones
   wf2.py gate [--changed f]... [--class C]...   the proportional gate
   wf2.py sweep                 the full regression sweep, smoke first
+  wf2.py ticket <record> --ids I...   transition tickets and post the gap comment of a record
   wf2.py writeback             turn the collected lessons into KB docs
   wf2.py --selftest
 
@@ -24,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +45,7 @@ CONFIG = ".claude/wf/config.json"
 LESSONS = ".claude/wf/lessons.jsonl"
 TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash", "PowerShell", "LSP", "Agent"]
 BUILD_CMD = re.compile(r"\bdotnet\s+build\b")
+CHANGED_ARGS_LIMIT = 20000
 STRIP_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_AGENT_SDK_VERSION", "ANTHROPIC_API_KEY")
 DEFAULTS = {
     "claude_cmd": None,
@@ -53,9 +59,12 @@ DEFAULTS = {
         "review": {"model": "opus", "effort": "medium"},
         "comment": {"model": "haiku", "effort": "medium"},
         "writeback": {"model": "sonnet", "effort": "medium"},
+        "decompose": {"model": "opus", "effort": "medium"},
+        "merge": {"model": "opus", "effort": "medium"},
+        "spec": {"model": "sonnet", "effort": "medium"},
     },
     # Rounds per agent; 0 records only. Hard ceiling is twice the cap, or `uncapped_ceiling`.
-    "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0},
+    "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0, "decompose": 40, "merge": 0},
     "uncapped_ceiling": 500,
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
@@ -68,6 +77,15 @@ DEFAULTS = {
     "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
     "path_triggers": True,
     "tier": {"large_extract_bytes": 15000, "large_criteria": 12},
+    # `defs`: {path, branch, database, port}. `seed.copy`: paths a checkout lacks because git does not
+    # track them; `seed.files`: path -> template with {database} {port} {name} {path}.
+    "slots": {"integration": None, "default": 2, "defs": [],
+              "seed": {"copy": [], "files": {}, "build": None, "database": "{name}", "port_base": None, "port_skip": []}},
+    "queue": {"spec_path": ".claude/wf/specs/{id}.md", "sweep": True},
+    # Lines from both sides are kept for these paths at a merge; no agent needed.
+    "merge": {"union": [LESSONS]},
+    # [from_hour, to_hour] local time a sweep or an epic final gate does not start in.
+    "locks": {"sweep_quiet_hours": None},
 }
 
 
@@ -98,6 +116,7 @@ def load_config(path=CONFIG):
         out = merged(out, out["test_next"])
     out["kb_dir"] = cfg.get("kb_dir", ".claude/kb")
     out["archive_dir"] = cfg.get("archive_dir")
+    out["spec_source"] = cfg.get("spec_source")
     return out
 
 
@@ -122,41 +141,140 @@ def worker_env(extra):
 
 
 # ---------------------------------------------------------------- locks
+LOCK_BYTE = 1 << 30  # Windows locks are mandatory: past EOF, so the pid at the start stays readable.
+
+
 def lock_dir():
     common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
-    path = os.path.join(common or ".", "wf2-locks")
+    path = os.path.abspath(os.path.join(common or ".", "wf2-locks"))
     os.makedirs(path, exist_ok=True)
     return path
 
 
+def poll_seconds():
+    return float(os.environ.get("WF2_POLL_S", "2"))
+
+
+def _os_lock(fd):
+    """Take the OS lock on `fd` without waiting; OSError when another handle holds it. The OS drops it
+    when the holder dies, whatever way, so a stale holder cannot exist and no two can hold it. A pid
+    file cannot promise that: a reused pid never clears, and two takers of a dead pid can both win."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, LOCK_BYTE, 0)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _open_lock(path):
+    return os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
+
+
 @contextlib.contextmanager
-def lock(name, poll_s=2.0):
-    """A machine-wide named lock across worktrees, held in the shared git dir. Yields the seconds
-    spent waiting. A lock whose holder died is taken over."""
-    path = os.path.join(lock_dir(), name + ".lock")
+def lock(name, poll_s=None):
+    """A named lock shared by every worktree of the repo, in the common git dir. Yields the seconds
+    spent waiting. While it waits it holds a `<name>.wait.*` marker, which is how a sweep sees a queue.
+    The lock file names its holder's pid while held; it only ever serves as the thing locked."""
+    poll_s = poll_seconds() if poll_s is None else poll_s
+    fd = _open_lock(os.path.join(lock_dir(), name + ".lock"))
     t0 = time.monotonic()
-    while True:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    holder = f.read().strip()
-            except OSError:
-                holder = ""
-            if holder.isdigit() and not wf_verify._alive(int(holder)):
-                with contextlib.suppress(OSError):
-                    os.remove(path)
-                continue
-            time.sleep(poll_s)
-    with os.fdopen(fd, "w") as f:
-        f.write(str(os.getpid()))
+    marker = None
     try:
-        yield round(time.monotonic() - t0, 1)
+        while True:
+            try:
+                _os_lock(fd)
+                break
+            except OSError:
+                if marker is None:
+                    marker = _queue_marker(name)
+                time.sleep(poll_s)
+        os.lseek(fd, 0, 0)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        waited = round(time.monotonic() - t0, 1)
+        if marker:
+            _drop_marker(marker)
+            marker = None
+        yield waited
     finally:
+        if marker:
+            _drop_marker(marker)
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, 0)
+        os.close(fd)
+
+
+def _queue_marker(name):
+    path = os.path.join(lock_dir(), "%s.wait.%d.%d" % (name, os.getpid(), threading.get_ident()))
+    fd = _open_lock(path)
+    _os_lock(fd)
+    return fd, path
+
+
+def _drop_marker(marker):
+    fd, path = marker
+    os.close(fd)
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
+def held(name):
+    """Whether a live process holds the named lock right now."""
+    path = os.path.join(lock_dir(), name + ".lock")
+    if not os.path.exists(path):
+        return False
+    fd = _open_lock(path)
+    try:
+        _os_lock(fd)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def held_locks():
+    return sorted(n for n in os.listdir(lock_dir()) if n.endswith(".lock") and held(n[:-5]))
+
+
+def queued(name):
+    """Whether a live process waits for the named lock. A dead waiter's marker is cleared."""
+    for path in glob.glob(os.path.join(lock_dir(), name + ".wait.*")):
+        try:
+            fd = _open_lock(path)
+        except OSError:
+            continue
+        try:
+            _os_lock(fd)
+        except OSError:
+            os.close(fd)
+            return True
+        os.close(fd)
         with contextlib.suppress(OSError):
             os.remove(path)
+    return False
+
+
+def in_quiet_hours(window, hour):
+    if not window:
+        return False
+    start, end = window
+    return start <= hour < end if start <= end else hour >= start or hour < end
+
+
+@contextlib.contextmanager
+def sweep_lock(cfg, poll_s=None):
+    """sweep.lock, then gate.lock for the whole sweep. It holds back while a gate is queued or in the
+    configured quiet hours: a sweep saturates the box and would stall every gate behind it."""
+    poll_s = poll_seconds() if poll_s is None else poll_s
+    t0 = time.monotonic()
+    with lock("sweep", poll_s):
+        while queued("gate") or in_quiet_hours(cfg["locks"]["sweep_quiet_hours"], time.localtime().tm_hour):
+            time.sleep(poll_s)
+        with lock("gate", poll_s):
+            yield round(time.monotonic() - t0, 1)
 
 
 # ---------------------------------------------------------------- worker sessions
@@ -176,9 +294,9 @@ def find_transcript(session_id):
     return hits[0] if hits else None
 
 
-def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, phase=None, attempt=1):
+def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, phase=None, attempt=1, cwd=None):
     """One `claude -p` session. Returns result text plus usage; `capped` when the soft cap fired
-    or the ceiling ended it. Recorded on the phase's manifest record."""
+    or the ceiling ended it. Recorded on the phase's manifest record. `cwd` is the checkout it works in."""
     agent = cfg["agents"][role]
     transcript_before = 0
     if resume:
@@ -203,7 +321,7 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     t0 = time.monotonic()
     try:
         r = subprocess.run(argv, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                           env=env, timeout=cfg["agent_timeout_s"])
+                           env=env, timeout=cfg["agent_timeout_s"], cwd=cwd)
         raw, code, err = r.stdout, r.returncode, r.stderr
     except subprocess.TimeoutExpired as e:
         raw, code, err = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), -1, "timeout"
@@ -366,13 +484,17 @@ def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive
     tests = (g.get("tests_after_fix") if scoped else None) or g["tests"]
     if tests:
         args = " ".join("--changed %s" % shlex.quote(p) for p in changed)
+        if len(args) > CHANGED_ARGS_LIMIT:
+            # A wave's files can pass Windows' command line limit; the runner selects by test sources.
+            args = " ".join("--changed %s" % shlex.quote(p) for p in changed if re.search(cfg["review"]["edit_only"], p))
         args += " " + " ".join("--class %s" % shlex.quote(c) for c in classes)
         steps.append(("tests", tests.format(args=args.strip())))
     return steps
 
 
-def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_by_path=False, drive=False, scoped=False):
-    """Fail-fast under gate.lock, the build under build.lock too, teardown on every path."""
+def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_by_path=False, drive=False, scoped=False, final=False):
+    """Fail-fast under gate.lock (`final`: sweep.lock as well, it may run long), the build under
+    build.lock too, teardown on every path."""
     log = os.path.join(run_dir, log_name)
     open(log, "w", encoding="utf-8").close()
     t0 = time.monotonic()
@@ -380,7 +502,7 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
     if drive and not os.path.exists(os.path.join(run_dir, "drive-spec.json")):
         return {"pass": False, "failed": "drive", "results": [], "log": log, "queue_wait_s": 0, "wall_s": 0,
                 "reason": "the spec marks a browser-only symptom and the run left no drive-spec.json"}
-    with lock("gate") as waited:
+    with (sweep_lock(cfg) if final else lock("gate")) as waited:
         wait += waited
         try:
             for kind, cmd in gate_plan(cfg, changed, classes, run_dir, force_by_path, drive, scoped):
@@ -479,9 +601,13 @@ def test_command():
 def setup(cfg, a):
     with open(a.spec, encoding="utf-8") as f:
         text = f.read()
-    buf = _capture(wf_manifest.main, ["setup", "--workflow", "simple" if a.tier == "simple" else "task", "--spec", a.spec])
-    run_dir = json.loads(buf)["run_dir"]
+    args = ["setup", "--workflow", "simple" if a.tier == "simple" else "task", "--spec", a.spec]
+    if getattr(a, "run_id", None):
+        args += ["--run-dir", ".claude/wf/runs/" + a.run_id, "--id", a.run_id]
+    run_dir = json.loads(_capture(wf_manifest.main, args))["run_dir"]
     facts = spec_facts(text, a.spec)
+    if getattr(a, "prefix", None):
+        facts["prefix"] = a.prefix
     st = dict(facts, spec=a.spec, step="retrieve", tier=None, build={}, fix_attempts=0, review_done=False,
               findings=[], reviewer_tests={}, no_review=a.no_review, no_commit=a.no_commit, no_ticket=a.no_ticket)
     brief = os.path.join(run_dir, "brief.md")
@@ -496,6 +622,9 @@ def setup(cfg, a):
     size = os.path.getsize(brief)
     if size > cfg["brief"]["max_bytes"]:
         raise Stop("skipped", "the brief is %d bytes, over %d: decompose first" % (size, cfg["brief"]["max_bytes"]))
+    if getattr(a, "notes", None):
+        with open(a.notes, encoding="utf-8") as f, open(brief, "a", encoding="utf-8") as out:
+            out.write("\n" + f.read())
     st["tier"] = choose_tier(a.tier, text, size, cfg)
     st["brief_bytes"] = size
     write_kb_table(cfg, run_dir)
@@ -930,8 +1059,7 @@ def close_ticket(cfg, run_dir, st, gaps):
     t = cfg["ticket"]
     for tid in st["ids"]:
         if t["transition"]:
-            # Resolved through PATH: a bare "bash" on Windows finds the WSL launcher in System32 first.
-            r = subprocess.run([shutil.which("bash") or "bash", "-c", t["transition"].format(id=tid)],
+            r = subprocess.run([wf_verify.find_bash() or "bash", "-c", t["transition"].format(id=tid)],
                                capture_output=True, text=True, encoding="utf-8", errors="replace")
             lines.append("%s: %s" % (tid, (r.stdout.strip().splitlines() or [""])[-1][:160]) if r.returncode == 0
                          else "FAILED: %s transition: %s" % (tid, r.stderr.strip()[:200]))
@@ -1025,6 +1153,9 @@ def cmd_run(cfg, a):
 
 def cmd_resume(cfg, a):
     st = load_state(a.run_dir)
+    if st.get("batch"):
+        import wf2_batch
+        return wf2_batch.cmd_resume(cfg, a)
     mf("set-status", "--run-dir", a.run_dir, "--status", "running")
     if st["step"] in ("fix", "gate"):
         st["fix_attempts"] = 0
@@ -1058,8 +1189,13 @@ def cmd_test(cfg, a):
 
 def cmd_gate(cfg, a):
     os.makedirs(".claude/wf", exist_ok=True)
-    changed = a.changed if a.changed else [p for p in wf_tree.paths_of(wf_tree.status_text().splitlines())]
-    out = run_gate(cfg, changed, a.cls, ".claude/wf", log_name="gate.log", force_by_path=a.all_paths)
+    changed = list(a.changed)
+    if a.changed_from:
+        with open(a.changed_from, encoding="utf-8") as f:
+            changed += f.read().splitlines()
+    if not changed and not a.final:
+        changed = wf_tree.paths_of(wf_tree.status_text().splitlines())
+    out = run_gate(cfg, changed, a.cls, ".claude/wf", log_name="gate.log", force_by_path=a.all_paths, final=a.final)
     print(json.dumps({k: out.get(k) for k in ("pass", "failed", "reason", "log", "queue_wait_s", "wall_s")}, indent=2))
     return 0 if out["pass"] else 1
 
@@ -1068,7 +1204,7 @@ def cmd_sweep(cfg, a):
     """Smoke first, then every test; only a green sweep moves sweep-last-green."""
     log = ".claude/wf/sweep.log"
     open(log, "w", encoding="utf-8").close()
-    with lock("sweep"), lock("gate"):
+    with sweep_lock(cfg):
         for cmd in cfg["gate"]["sweep"]:
             if BUILD_CMD.search(cmd):
                 with lock("build"):
@@ -1082,6 +1218,18 @@ def cmd_sweep(cfg, a):
         f.write(subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout)
     print("wf2 sweep: green; log %s" % log)
     return 0
+
+
+def cmd_ticket(cfg, a):
+    """Step 6's tracker half, for a record whose commit is on the integration branch."""
+    gaps = []
+    path = os.path.join(a.record, "gaps.md")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            gaps = [ln[2:].strip() for ln in f if ln.startswith("- ")]
+    lines = close_ticket(cfg, a.record, {"no_ticket": False, "ids": a.ids}, gaps)
+    print("\n".join(lines))
+    return 1 if any(ln.startswith("FAILED") for ln in lines) else 0
 
 
 def cmd_writeback(cfg, a):
@@ -1416,7 +1564,7 @@ def selftest():
             real_run, seen = wf_verify.run_cmd, []
 
             def spy(cmd, log):
-                seen.append((cmd, sorted(os.listdir(lock_dir()))))
+                seen.append((cmd, held_locks()))
                 return {"cmd": cmd, "exit": 0, "seconds": 0}
             wf_verify.run_cmd = spy
             try:
@@ -1429,6 +1577,8 @@ def selftest():
         finally:
             os.environ.pop("FAKE_SCRIPT", None)
             os.chdir(cwd)
+    import wf2_batch
+    wf2_batch.selftest()
     print("wf2 selftest OK")
 
 
@@ -1445,20 +1595,39 @@ def main(argv=None):
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--no-commit", action="store_true")
     p.add_argument("--no-ticket", action="store_true")
+    p.add_argument("--run-id", help="run dir and manifest id, instead of the spec's slug")
+    p.add_argument("--prefix", help="commit subject prefix, instead of the spec's")
+    p.add_argument("--notes", help="file appended to the brief")
+    p.add_argument("--hold", help="named lock to hold for the whole run")
     p = sub.add_parser("resume")
     p.add_argument("run_dir")
+    p.add_argument("--retry", action="store_true", help="a queue or epic: also retry its stopped and parked items")
+    p.add_argument("--hold", help="named lock to hold for the whole run")
     p = sub.add_parser("test")
     p.add_argument("--class", dest="cls", action="append", default=[])
     p = sub.add_parser("gate")
     p.add_argument("--changed", nargs="*", default=[])
     p.add_argument("--class", dest="cls", action="append", default=[])
     p.add_argument("--all-paths", action="store_true", help="fire every by_path rule (merged-tree gate)")
+    p.add_argument("--changed-from", help="file with more changed paths, one per line")
+    p.add_argument("--final", action="store_true", help="run under sweep.lock")
+    p.add_argument("--hold", help="named lock to hold for the whole gate")
     sub.add_parser("sweep")
     sub.add_parser("writeback")
+    p = sub.add_parser("ticket")
+    p.add_argument("record")
+    p.add_argument("--ids", nargs="+", required=True)
+    import wf2_batch
+    wf2_batch.add_parsers(sub)
     a = ap.parse_args(argv)
     cfg = load_config()
-    return {"run": cmd_run, "resume": cmd_resume, "test": cmd_test, "gate": cmd_gate,
-            "sweep": cmd_sweep, "writeback": cmd_writeback}[a.cmd](cfg, a)
+    handler = {"run": cmd_run, "resume": cmd_resume, "test": cmd_test, "gate": cmd_gate,
+               "sweep": cmd_sweep, "writeback": cmd_writeback, "ticket": cmd_ticket,
+               "queue": wf2_batch.cmd_queue, "epic": wf2_batch.cmd_epic, "slot": wf2_batch.cmd_slot}[a.cmd]
+    if getattr(a, "hold", None):
+        with lock(a.hold):
+            return handler(cfg, a)
+    return handler(cfg, a)
 
 
 if __name__ == "__main__":

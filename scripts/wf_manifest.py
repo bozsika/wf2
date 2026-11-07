@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 MANIFEST = "manifest.json"
@@ -55,7 +56,15 @@ def save(run_dir, m):
     fd, tmp = tempfile.mkstemp(dir=run_dir, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(m, f, indent=2)
-    os.replace(tmp, os.path.join(run_dir, MANIFEST))
+    # Windows refuses the replace while any reader has the manifest open.
+    for attempt in range(50):
+        try:
+            os.replace(tmp, os.path.join(run_dir, MANIFEST))
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
 
 
 def create_manifest(run_dir, id_, workflow, spec, loop_limit, user_verify):
