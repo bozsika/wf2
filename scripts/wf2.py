@@ -627,13 +627,22 @@ def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive
         steps.append(("drive", g["drive"].format(run=run_dir or ".")))
     tests = (g.get("tests_after_fix") if scoped else None) or g["tests"]
     if tests:
-        args = " ".join("--changed %s" % shlex.quote(p) for p in changed)
-        if len(args) > CHANGED_ARGS_LIMIT:
-            # A wave's files can pass Windows' command line limit; the runner selects by test sources.
-            args = " ".join("--changed %s" % shlex.quote(p) for p in changed if re.search(cfg["review"]["edit_only"], p))
-        args += " " + " ".join("--class %s" % shlex.quote(c) for c in classes)
-        steps.append(("tests", tests.format(args=args.strip())))
+        batches = changed_batches(changed)
+        batches[-1] = (batches[-1] + " " + " ".join("--class %s" % shlex.quote(c) for c in classes)).strip()
+        steps += [("tests", tests.format(args=args)) for args in batches]
     return steps
+
+
+def changed_batches(changed):
+    """`--changed` arguments, one string per test command. A list past the command line limit becomes
+    several commands, not a shorter list: any changed path may be what selects a test project."""
+    batches = [""]
+    for p in changed:
+        arg = "--changed %s" % shlex.quote(p)
+        if batches[-1] and len(batches[-1]) + len(arg) + 1 > CHANGED_ARGS_LIMIT:
+            batches.append("")
+        batches[-1] = (batches[-1] + " " + arg).strip()
+    return batches
 
 
 def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_by_path=False, drive=False, scoped=False, final=False):
