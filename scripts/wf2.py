@@ -10,7 +10,8 @@
                                changed test classes and the named ones
   wf2.py gate [--changed f]... [--class C]...   the proportional gate
   wf2.py sweep                 the full regression sweep, smoke first
-  wf2.py ticket <record> --ids I...   transition tickets and post the gap comment of a record
+  wf2.py ticket <record> --ids I... [--journal F] [--hold L]   transition tickets and post the gap
+                               comment of a record; a journal makes a repeat skip what already ran
   wf2.py writeback             turn the collected lessons into KB docs
   wf2.py --selftest
 
@@ -78,7 +79,9 @@ DEFAULTS = {
     "test": {"build": None, "run": None},
     "test_command": "scoped",
     "test_next": {},
-    "ticket": {"transition": None, "comment_instruction": None},
+    # `state` prints a ticket's current state on its last line; `transition` then runs only if that
+    # matches the `move_from` regex, so a repeat or a ticket a human advanced stays put. Both or neither.
+    "ticket": {"transition": None, "comment_instruction": None, "state": None, "move_from": None},
     "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
     "path_triggers": True,
     "tier": {"large_extract_bytes": 15000, "large_criteria": 12},
@@ -1204,29 +1207,107 @@ def step_close(cfg, run_dir, st, report):
     return run_dir
 
 
-def close_ticket(cfg, run_dir, st, gaps):
+COMMENT_RETRY = ("\n\nAn earlier attempt at this comment was cut off and may have posted it. Read the ticket's comments "
+                 "first; post only what is not there yet, and report that plainly when nothing is left to post.")
+
+
+def ticket_shell(cmd):
+    """(exit code, stdout, stderr) of a configured ticket command."""
+    p = subprocess.Popen([wf_verify.find_bash() or "bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, encoding="utf-8", errors="replace", **HIDDEN)
+    with track_child(p.pid):
+        out, err = p.communicate()
+    return p.returncode, out, err
+
+
+class TicketJournal:
+    """What this record's ticket calls got to, saved around each call so a repeat after a kill skips
+    what ran. `path` None keeps nothing: a plain run closes once."""
+
+    def __init__(self, path):
+        self.path, self.steps = path, {}
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.steps = json.load(f)
+
+    def get(self, key):
+        return self.steps.get(key) or {}
+
+    def note(self, key, state, line=None):
+        self.steps[key] = {"state": state, "line": line}
+        if self.path:
+            with open(self.path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(self.steps, f, ensure_ascii=False, indent=1)
+            os.replace(self.path + ".tmp", self.path)
+
+
+def move_ticket(t, tid, journal):
+    """One ticket's transition, its report line. With `state` and `move_from` the tracker decides
+    whether a repeat is due; without them a call cut off mid-way counts as made."""
+    step = journal.get(tid)
+    if step.get("state") == "done":
+        return step["line"]
+    if t.get("state") and t.get("move_from"):
+        code, out, err = ticket_shell(t["state"].format(id=tid))
+        current = (out.strip().splitlines() or [""])[-1].strip()
+        if code != 0 or not current:
+            return "FAILED: %s state read: %s" % (tid, (err or out).strip()[:200])
+        if not re.search(t["move_from"], current):
+            line = "%s: left at %s" % (tid, current[:160])
+            journal.note(tid, "done", line)
+            return line
+    elif step.get("state") == "intent":
+        line = "%s: a call cut off earlier may have moved it; not repeated, check it by hand" % tid
+        journal.note(tid, "done", line)
+        return line
+    journal.note(tid, "intent")
+    code, out, err = ticket_shell(t["transition"].format(id=tid))
+    if code != 0:
+        journal.note(tid, "failed")
+        return "FAILED: %s transition: %s" % (tid, err.strip()[:200])
+    line = "%s: %s" % (tid, (out.strip().splitlines() or [""])[-1][:160])
+    journal.note(tid, "done", line)
+    return line
+
+
+def post_comment(cfg, run_dir, journal):
+    """The gap comment, its report line."""
+    step = journal.get("comment")
+    if step.get("state") == "done":
+        return step["line"]
+    journal.note("comment", "intent")
+    # run_dir is the committed archive by now: the agent's session files go to a scratch dir.
+    scratch = ".claude/wf/runs/%s.close" % os.path.basename(os.path.normpath(run_dir))
+    os.makedirs(scratch, exist_ok=True)
+    try:
+        prompt = ("Read and follow `%s/on-end-phase.md`. Run dir: `%s`. Spec: `%s/spec.md`. Gaps: `%s/gaps.md`. Instructions:\n1. %s"
+                  % (PROMPTS.replace("\\", "/"), scratch, run_dir, run_dir, cfg["ticket"]["comment_instruction"]))
+        res = run_agent(cfg, scratch, "comment", prompt + (COMMENT_RETRY if step else ""))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    text = (res["result"] or "").strip()[:300]
+    if res["exit"] != 0 or not text:
+        journal.note("comment", "failed")
+        return "FAILED: the comment agent returned nothing" if not text else "FAILED: %s" % text
+    if any(ln.startswith("FAILED") for ln in text.splitlines()):
+        journal.note("comment", "failed")
+        return text
+    journal.note("comment", "done", text)
+    return text
+
+
+def close_ticket(cfg, run_dir, st, gaps, journal_path=None):
     """State transition by script; the Hungarian gap comment needs a model, and only on gaps."""
     lines = []
     if st["no_ticket"] or not st["ids"]:
         return ["no ticket action"] if st["ids"] else ["no ticket on the spec"]
     t = cfg["ticket"]
+    journal = TicketJournal(journal_path)
     for tid in st["ids"]:
         if t["transition"]:
-            r = subprocess.run([wf_verify.find_bash() or "bash", "-c", t["transition"].format(id=tid)],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            lines.append("%s: %s" % (tid, (r.stdout.strip().splitlines() or [""])[-1][:160]) if r.returncode == 0
-                         else "FAILED: %s transition: %s" % (tid, r.stderr.strip()[:200]))
+            lines.append(move_ticket(t, tid, journal))
     if gaps and t["comment_instruction"]:
-        # run_dir is the committed archive by now: the agent's session files go to a scratch dir.
-        scratch = ".claude/wf/runs/%s.close" % os.path.basename(os.path.normpath(run_dir))
-        os.makedirs(scratch, exist_ok=True)
-        try:
-            prompt = ("Read and follow `%s/on-end-phase.md`. Run dir: `%s`. Spec: `%s/spec.md`. Gaps: `%s/gaps.md`. Instructions:\n1. %s"
-                      % (PROMPTS.replace("\\", "/"), scratch, run_dir, run_dir, t["comment_instruction"]))
-            res = run_agent(cfg, scratch, "comment", prompt)
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
-        lines.append((res["result"] or "FAILED: the comment agent returned nothing").strip()[:300])
+        lines.append(post_comment(cfg, run_dir, journal))
     else:
         lines.append("no gaps, no comment")
     return lines
@@ -1380,9 +1461,9 @@ def cmd_ticket(cfg, a):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             gaps = [ln[2:].strip() for ln in f if ln.startswith("- ")]
-    lines = close_ticket(cfg, a.record, {"no_ticket": False, "ids": a.ids}, gaps)
+    lines = close_ticket(cfg, a.record, {"no_ticket": False, "ids": a.ids}, gaps, a.journal)
     print("\n".join(lines))
-    return 1 if any(ln.startswith("FAILED") for ln in lines) else 0
+    return 1 if any(part.startswith("FAILED") for ln in lines for part in ln.splitlines()) else 0
 
 
 def cmd_writeback(cfg, a):
@@ -1770,6 +1851,8 @@ def main(argv=None):
     p = sub.add_parser("ticket")
     p.add_argument("record")
     p.add_argument("--ids", nargs="+", required=True)
+    p.add_argument("--journal", help="file recording which calls ran, so a repeat skips them")
+    p.add_argument("--hold", help="named lock to hold for the whole call")
     import wf2_batch
     wf2_batch.add_parsers(sub)
     a = ap.parse_args(argv)
