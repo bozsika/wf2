@@ -60,20 +60,21 @@ Do not print the spec — output only its path, then recommend one workflow — 
   model setting, rule or icon wiring the change copies or widens), it is simple — no
   matter how many screens, entity families or document types it reaches. Breadth
   through one shared seam or one repeated pattern is volume, not design. A bug whose
-  cause you already saw while verifying seams is simple too. No plan phase, runs
-  inline, ~30 min (most of it the verify sweep).
+  cause you already saw while verifying seams is simple too. Build and gate, no
+  review.
 - `/wf:task <path>` — one concern, but no precedent covers it: a new mechanism or
   contract to design, a recorded decision to reverse, several files whose change
   order matters, or a bug whose cause is unknown and needs diagnosis (reproduction,
-  log reading, vendor internals). ~100 min.
-- `/wf:epic <path>` — two or more independently shippable deliverables that each need
-  a plan of their own. Deliverables that are each a paragraph are one simple or task
-  run, not an epic — an epic's decompose, integrate and writeback cost ~25 min on top of
-  its subtasks. Never recommend an epic you expect to decompose into one subtask.
+  log reading, vendor internals). Build, gate and review; the driver adds a plan
+  when the brief is large (`--tier large` forces one).
+- `/wf:epic <path> --slots N` — two or more independently shippable deliverables
+  that each need a plan of their own. Deliverables that are each a paragraph are one
+  simple or task run, not an epic. Never recommend an epic you expect to decompose
+  into one subtask. Independent tickets that need no decomposition go to
+  `/wf:queue` instead.
 
 Name the runner-up too, one clause on why you did not pick it. Sizing is a guess
-from the spec text; `/wf:simple` fails over to `/wf:task` on its own, in the same
-run dir, if it turns out to need a plan — a failover costs minutes, a needless plan
-and review an hour. So "it might need a plan" or "simple would fail over anyway" is
-never a reason to pass over simple: recommend simple unless you can name the design
-decision or the unknown cause.
+from the spec text; a simple run whose build agent reports gaps is escalated to a
+review by the driver on its own, so "simple might miss something" is never a reason
+to pass over simple: recommend simple unless you can name the design decision or the
+unknown cause.
