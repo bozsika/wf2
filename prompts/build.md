@@ -24,7 +24,10 @@ leaves out: read the range a criterion needs, never the whole spec.
   plan, one scenario test per criterion story. Extend an existing scenario before adding a method.
   A branch gets no test unless a criterion names it. The brief's rules digest says where tests go.
 - **Browser drive.** Only for a spec-marked browser symptom or a UI behaviour no test can decide.
-  Put every probe in one drive spec and run it once; the hook warns at the fifth `capture`.
+  A value, text or format a screen shows is decided by a test, not by a screenshot. Put every
+  probe in one drive spec and run it once. A shot gets two capture runs: when the second fails,
+  list it under `gaps:` as `needs evidence this run cannot produce` and under `manual:`, and move
+  on. The hook warns from the fourth `capture` and refuses the ninth.
 {drive}
 {host}
 - Build only what the spec requires; reuse before writing new; smallest working diff.

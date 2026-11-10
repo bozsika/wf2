@@ -53,6 +53,11 @@ in the pipeline drives the UI, so an unmarked one just becomes noise a later
 phase has to hand back anyway. Marking it at spec time is what keeps it out of
 every machine phase and in the human testers' hands.
 
+Ask for a screenshot only where nothing but rendering can decide the criterion (visual
+arrangement, styling). A value, text or format a screen shows is decided by a test, so
+that criterion carries no screenshot marker: each one costs a host boot and a browser
+drive, and a shot that cannot be produced stalls the run on evidence, not on behaviour.
+
 Do not print the spec — output only its path, then recommend one workflow — the first that fits, in order:
 
 - `/wf:simple <path>` — one concern, obvious approach, nothing to design. **Precedent

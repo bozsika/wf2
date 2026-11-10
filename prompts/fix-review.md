@@ -11,6 +11,9 @@ Changed files so far:
 - Confirm each claim against the code first. A claim that is wrong in a way you can show goes in
   your return, with the evidence, and you leave that code alone; the re-review decides.
 - A gap the spec asks for is work to do now, not to explain.
+- A finding that asks for a screenshot gets two capture runs. When the second fails, stop: say in
+  your return which shot could not be produced and what a human should look at. The re-review
+  routes it to a manual check.
 - A missing-test finding is met by one scenario test that fails with the behaviour reverted. Extend
   an existing scenario before adding a method.
 - A red test is a product bug or a wrong test, in that order, and you decide. The only escalation

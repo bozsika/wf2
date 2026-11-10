@@ -27,12 +27,18 @@ Check, in this order:
    and edit no file. A branch no criterion names needs no test. Weigh the method and time delta and
    the budgets against the checklist.
 3. **Gaps.** Compare each `gaps:` line against the spec. A gap the spec asks for and that needs no
-   user decision is Critical, whatever reason it cites.
-4. **Failure modes** in the checklist and the KB docs the diff steps on.
+   user decision is Critical, whatever reason it cites, unless it is an evidence gap.
+4. **Evidence gaps.** A screenshot or a browser drive is evidence, not behaviour. When a test in
+   the diff decides the criterion, or code the diff leaves alone already does what it asks, a
+   screenshot that is missing, partial or failed is not a finding: put the criterion in `manual`,
+   saying what a human should look at. The same holds for a shot the build or fix return says it
+   attempted and could not produce. A missing screenshot is Critical only for a criterion nothing
+   but rendering can decide (visual arrangement, styling) that nobody attempted to capture.
+5. **Failure modes** in the checklist and the KB docs the diff steps on.
 
 Severity is Critical or nothing. A criterion unmet, a criterion with no discriminating test, a real
-defect, a deferred gap: Critical. Style, preferences, improvements outside the
-spec: do not report them.
+defect, a deferred gap that is not an evidence gap: Critical. Style, preferences, improvements
+outside the spec: do not report them.
 
 If you are told to wrap up, stop and return what you have.
 

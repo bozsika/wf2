@@ -1032,6 +1032,10 @@ def step_fix(cfg, run_dir, st):
     prompt = prompt_text(template, brief="%s/brief.md" % run_dir, findings=findings, diffstat=diffstat(changed), test=test_command())
     res = run_agent(cfg, run_dir, "fix", prompt, cap=cfg["caps"]["fix"], env_extra=env, phase="fix", attempt=attempt)
     ret = parse_return(res["result"])
+    # The re-review is told to weigh a disputed claim and an unproducible shot; it can only do
+    # that with the fix agent's own words in front of it.
+    if st.get("fix_source") == "review":
+        st["fix_return"] = "\n".join(ret["summary"])
     status = "pass" if ret["status"] == "DONE" and not res["capped"] else "fail"
     mf("phase-end", "--run-dir", run_dir, "--phase", "fix", "--attempt", str(attempt), "--status", status)
     if res["capped"]:
@@ -1070,6 +1074,8 @@ def step_review(cfg, run_dir, st):
         delta = ("This is a re-review of the fix for these prior findings; check only that they are cleared and "
                  "that the fix introduced nothing new. Do not re-review the rest:\n\n%s"
                  % json.dumps(st["findings"], indent=1, ensure_ascii=False))
+        if st.get("fix_return"):
+            delta += "\n\nThe fix agent's return:\n\n%s" % st["fix_return"]
     prompt = prompt_text("review.md", brief="%s/brief.md" % run_dir, spec="%s/spec.md" % run_dir, checklist=cfg["review"]["checklist"] or "(none)",
                          kb=review_kb_list(cfg, run_dir, st, changed), summary=summary, changed="\n".join(changed), delta=delta)
     before = file_hashes(changed)

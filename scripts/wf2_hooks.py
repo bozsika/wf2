@@ -19,9 +19,13 @@ from kb_retrieve import glob_to_re, norm
 MAX_READ_LIMIT = 400
 LONG_FILE_LINES = 300
 MAX_KB_HITS = 30
-CAPTURE_WARN_AT = 5
+CAPTURE_WARN_AT = 4
+CAPTURE_DENY_AT = 9
 CAPTURE_WARNING = ("capture #%d this session: a drive is for a spec-marked browser symptom or a UI behaviour "
-                   "no test can decide; batch the remaining probes into one spec")
+                   "no test can decide; batch the remaining probes into one spec. A shot that failed twice goes "
+                   "under gaps: as `needs evidence this run cannot produce`. Capture #%d is refused.")
+CAPTURE_DENIAL = ("capture #%d this session is over the budget: stop driving the browser. Report every shot still "
+                  "missing under gaps: as `needs evidence this run cannot produce` and under manual:, then return.")
 CAPTURE_CMD = re.compile(r"\bwf\.mjs\s+capture\b")
 EVIDENCE_EXT = (".png", ".jpg", ".trx", ".pdf")
 WRAP_UP = "wrap up: write your summary and return it now, in the shape your prompt asks for"
@@ -267,10 +271,12 @@ def pre(hook, env):
                     pass
     if not reason:
         n = capture_count(hook, env)
-        if n == CAPTURE_WARN_AT:
+        if n < CAPTURE_WARN_AT:
+            return None
+        if n < CAPTURE_DENY_AT:
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
-                                           "additionalContext": CAPTURE_WARNING % n}}
-        return None
+                                           "additionalContext": CAPTURE_WARNING % (n, CAPTURE_DENY_AT)}}
+        reason = CAPTURE_DENIAL % n
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                    "permissionDecision": "deny",
                                    "permissionDecisionReason": reason}}
@@ -436,13 +442,17 @@ def selftest():
 
         cap = lambda tool="Bash", agent=None, cmd="node tools/workflow/wf.mjs capture --spec s.json": dict(
             call(tool, command=cmd), session_id="c1", **({"agent_id": agent} if agent else {}))
-        outs = [pre(cap(), env) for _ in range(6)]
-        assert [bool(o) for o in outs] == [False] * 4 + [True, False], "warns at the 5th only"
-        warn = outs[4]["hookSpecificOutput"]
-        assert "permissionDecision" not in warn and "capture #5" in warn["additionalContext"]
+        outs = [pre(cap(), env) for _ in range(10)]
+        assert [bool(o) for o in outs] == [False] * 3 + [True] * 7, "silent until the 4th"
+        warn = outs[3]["hookSpecificOutput"]
+        assert "permissionDecision" not in warn and "capture #4" in warn["additionalContext"]
+        assert "permissionDecision" not in outs[7]["hookSpecificOutput"], "the 8th still runs"
+        for n, out in ((9, outs[8]), (10, outs[9])):
+            refused = out["hookSpecificOutput"]
+            assert refused["permissionDecision"] == "deny" and "capture #%d" % n in refused["permissionDecisionReason"]
         assert pre(cap(agent="a9"), env) is None, "counted per agent"
         assert pre(cap("PowerShell", cmd="node tools/workflow/wf.mjs test --no-build"), env) is None
-        assert all(pre(cap("PowerShell", agent="b"), env) is None for _ in range(4))
+        assert all(pre(cap("PowerShell", agent="b"), env) is None for _ in range(3))
         assert pre(cap("PowerShell", agent="b"), env), "PowerShell counts too"
 
         table = os.path.join(td, "kb.json")
