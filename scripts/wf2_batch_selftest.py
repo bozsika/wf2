@@ -417,6 +417,10 @@ def test_gate_plan(td):
     assert ("boot", "boot") in plan and plan.index(("boot", "boot")) < plan.index(("tests", tests[0]))
     assert core.gate_plan(many, ["a b.cs"], ["K"]) == [("tests", "t --changed 'a b.cs' --class K")]
     assert core.gate_plan(many, [])[-1] == ("tests", "t ")
+    last = core.merged(many, {"gate": {"final": ["smoke"]}})
+    assert core.gate_plan(last, [], final=True) == [("final", "smoke")], "a final gate with nothing to name runs no tests"
+    assert core.gate_plan(last, [], ["K"], final=True) == [("tests", "t --class K"), ("final", "smoke")]
+    assert ("final", "smoke") not in core.gate_plan(last, ["a.cs"]), "only the final gate runs gate.final"
 
 
 def test_agent_process(td):
@@ -860,6 +864,46 @@ def test_linear_epic(td):
     assert len(repo.smokes()) == 3
     assert not [ln for ln in repo.event_lines() if "sweep=1" in ln], "no gate-extra classes, nothing for a final gate to add"
     assert repo.tickets() == ["HER-9"]
+    assert "Browser drive" not in repo.prompt("HER-9-s1.retrieve") and "Drive:" not in r.stdout, "no epic.drive, no drive"
+
+
+def test_epic_drive(td):
+    """With epic.drive the subtasks are told to leave their browser checks, and one drive agent takes
+    them all on the merged tree: its report is recorded, what it edited is not. gate.final runs once,
+    after the last wave, with no tests step when no spec names a class."""
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
+                          {"n": 2, "title": "B", "spec": "subtasks/2/spec.md", "deps": [1], "tier": "simple"}]}
+    write = {"{run}/subtasks/%d/spec.md" % n: "# Part %d\n## Issue\ni\n## Success criteria\n- c\n" % n for n in (1, 2)}
+    write["{run}/graph.json"] = json.dumps(graph)
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]},
+              "drive": {"drive": [{"write": {"seed.txt": "the drive agent was here\n", ".claude/wf/runs/HER-9-drive/a.png": "png"},
+                                   "result": "```\nDONE\nshown:\n- grid one shows it | a.png\nfailed:\n- tab two is hidden | an empty strip\nmanual:\n```\n"}]}}
+    for n, check in ((1, "grid one shows it"), (2, "tab two is hidden")):
+        script["HER-9-s%d" % n] = {"build": [dict(build({"f%d.txt" % n: "%d\n" % n}, "Add part %d" % n),
+                                                  result=done("Add part %d" % n) + "manual:\n- %s\n" % check)]}
+    final = 'echo "final $(git rev-parse HEAD) $(test -f f2.txt && echo merged)" >> "%s/drive/events.log"' % td.replace("\\", "/")
+    repo = Repo(td, "drive", script, slots=1, cfg={"epic": {"drive": True, "drive_docs": ["kb/drive.md"]},
+                                                   "gate": {"drive": "capture {run}/drive-spec.json", "final": [final]}})
+    write_epic_spec(repo)
+    r = repo.driver("epic", "epic.md", "--slots", "1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Drive: 1 shown, 1 failed, 0 left manual; evidence in " in r.stdout, r.stdout
+    assert "Drive failed: tab two is hidden | an empty strip" in r.stdout, r.stdout
+    assert "Run no browser drive in this subtask" in repo.prompt("HER-9-s1.retrieve")
+    prompt = repo.prompt("drive.drive")
+    assert "- grid one shows it" in prompt and "- tab two is hidden" in prompt and "### 2: B" in prompt, prompt
+    assert "capture .claude/wf/runs/HER-9-drive/drive-spec.json" in prompt and "Read `kb/drive.md` in full" in prompt, prompt
+    assert repo.git("show", "main:seed.txt") == "seed", "what the drive agent edited is not merged"
+    assert repo.git("status", "--porcelain", "--untracked-files=no", cwd=repo.slot_paths[0]) == "", "nor left in the slot"
+    assert os.path.exists(os.path.join(repo.slot_paths[0], ".claude/wf/runs/HER-9-drive/a.png")), "the evidence stays"
+    assert "tab two is hidden | an empty strip" in repo.git("show", "main:archive/HER-9/drive.md")
+    m = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
+    assert [p["status"] for p in m["phases"] if p["phase"] == "epic-drive"] == ["pass"], m["phases"]
+    events = repo.event_lines()
+    finals = [ln for ln in events if ln.startswith("final ")]
+    assert len(finals) == 1 and finals[0].endswith(" merged"), events
+    assert not [ln for ln in events if ln.startswith("gate ") and "sweep=1" in ln], "no class named, so the final gate ran no tests"
+    assert events.index(finals[0]) < events.index(next(ln for ln in events if ln.startswith("ticket "))), "the ticket follows the final gate"
 
 
 def kill_driver(proc):
@@ -1728,7 +1772,7 @@ def main():
             wf_verify.shutil.which = real
     wf2_hooks.selftest()
     tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_two_slot_queue, test_integration_unchecked, test_conflict_parks,
-             test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_resume_queue,
+             test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_epic_drive, test_resume_queue,
              test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
              test_unmerged_tip_refused,
              test_parked_kept, test_agent_commit_not_merged, test_ticket_once, test_ticket_failed, test_orphan_merge_agent, test_agent_moves_head,

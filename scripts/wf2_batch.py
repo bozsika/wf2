@@ -109,6 +109,19 @@ def dirty_paths(path):
             if not p.startswith(".claude/wf/") and not any(rx.search(p) for rx in DIRTY_EXEMPT)]
 
 
+def section_items(text, name, heading="## %s"):
+    """The `- ` lines under the line that is `heading % name`, up to the next line that is not one."""
+    items, inside = [], False
+    for ln in (text or "").splitlines():
+        if ln.strip() == heading % name:
+            inside = True
+        elif inside and ln.startswith("- "):
+            items.append(ln.rstrip())
+        elif inside and ln.strip():
+            break
+    return items
+
+
 def worktrees(root):
     """[(path, branch or None)] of every worktree of the repo."""
     items, path = [], None
@@ -362,6 +375,12 @@ class Batch:
                  "You work in `%s` on branch `%s`; other agents work in other worktrees at the same time, and "
                  "the driver merges your commit afterwards. Never switch, rebase, reset, merge or push this "
                  "branch, and never touch another worktree." % (slot["path"], slot["branch"]), ""]
+        if self.drives_at_end():
+            parts += ["## Browser drive", "",
+                      "Run no browser drive in this subtask unless the brief marks `drive:`. One drive runs on the "
+                      "merged tree when the epic ends, from the `manual:` lines the subtasks return. Write each UI "
+                      "behaviour no test can decide there, as a check a screenshot or a driven step can settle: name "
+                      "the screen, the record and what must show.", ""]
         deps = [s for s in self.subs if s["n"] in sub.get("deps", [])]
         lines = []
         for dep in deps:
@@ -1152,8 +1171,8 @@ class Batch:
                     self.start(slot, sub, "start")
 
     def final_gate(self):
-        """Every subtask's evidence classes on the combined tree. The last wave gate covered the rest of
-        this exact tree, so without classes nothing is left to run."""
+        """Every subtask's evidence classes on the combined tree, then the project's gate.final commands.
+        The last wave gate covered the rest of this exact tree, so without either nothing is left to run."""
         classes = []
         with open(os.path.join(self.run_dir, "spec.md"), encoding="utf-8") as f:
             classes += core.spec_facts(f.read(), "spec.md")["gate_extra"]
@@ -1161,17 +1180,74 @@ class Batch:
             with open(s["spec"], encoding="utf-8") as f:
                 classes += core.spec_facts(f.read(), "spec.md")["gate_extra"]
         classes = list(dict.fromkeys(classes))
-        if not classes:
+        if not classes and not self.cfg["gate"]["final"]:
             return True
         slot = self.free_slots()[0]
         tip = self.tip()
         self.move(slot, tip)
+        self.say("final gate on %s in %s" % (tip[:8], slot["name"]))
         res = self.gate(slot, [], classes, final=True)
         if not res.get("pass"):
             self.halt("the final gate is red at %s; see %s" % (res.get("failed"), res.get("log")))
             return False
         self.assert_gated(slot, tip)
         return True
+
+    def drives_at_end(self):
+        return bool(self.b["kind"] == "epic" and self.cfg["epic"]["drive"] and self.cfg["gate"]["drive"])
+
+    def drive_checks(self, slot):
+        """The manual checks each subtask recorded, under its title: the drive agent's list."""
+        parts = []
+        for s in self.subs:
+            r = git(slot["path"], "show", "HEAD:%s/summary.md" % s.get("record"), check=False)
+            lines = section_items(r.stdout, "Manual checks") if r.returncode == 0 else []
+            if lines:
+                parts += ["### %d: %s" % (s["n"], s.get("title")), ""] + lines + [""]
+        return "\n".join(parts).strip()
+
+    def epic_drive(self):
+        """One browser drive on the merged tree, over the checks the subtasks left for it. It decides
+        nothing: what it found goes to the record and the report, and a drive that failed only says so."""
+        if not self.drives_at_end() or not self.free_slots():
+            return
+        slot = self.free_slots()[0]
+        self.move(slot, self.tip())
+        checks = self.drive_checks(slot)
+        if not checks:
+            return
+        rel = ".claude/wf/runs/%s-drive" % self.m["id"]
+        shutil.rmtree(os.path.join(slot["path"], rel), ignore_errors=True)
+        os.makedirs(os.path.join(slot["path"], rel))
+        adir = os.path.join(self.run_dir, "drive")
+        os.makedirs(adir, exist_ok=True)
+        docs = "\n".join("- Read `%s` in full before you author the spec." % d for d in self.cfg["epic"]["drive_docs"])
+        prompt = core.prompt_text("epic-drive.md", checks=checks, out=rel, capture=self.cfg["gate"]["drive"].format(run=rel),
+                                  docs=docs, host=core.host_build_note(self.cfg))
+        started = wf_manifest.now()
+        before = self.place(slot)
+        self.say("driving the merged tree in %s" % slot["name"])
+        with core.lock(slot_lock(slot)):
+            res = core.run_agent(self.cfg, adir, "drive", prompt, cwd=slot["path"])
+            for cmd in self.cfg["gate"]["teardown"]:
+                wf_verify.run_cmd(cmd, os.path.join(adir, "teardown.log"), cwd=slot["path"])
+        text = "\n".join(ln for ln in (res["result"] or "").splitlines() if not ln.strip().startswith("```")).strip()
+        ok = text.startswith("DONE") and not res["capped"]
+        if self.place(slot) != before or dirty_paths(slot["path"]):
+            self.wipe(slot, force=True)
+            git(slot["path"], "checkout", "-q", "-B", slot["branch"], before[1])
+        evidence = "%s/%s" % (slot["path"], rel)
+        found = {k: section_items(text, k, heading="%s:") if ok else [] for k in ("shown", "failed", "manual")}
+        body = text if ok else "The drive agent returned no report: %s" % (text[:300] or res["stderr"][:200] or "nothing")
+        with open(os.path.join(self.run_dir, "drive.md"), "w", encoding="utf-8") as f:
+            f.write("# Drive on the merged tree\n\nEvidence: `%s`\n\n%s\n" % (evidence, body))
+        self.phase("epic-drive", "pass" if ok else "fail", started, slot=slot["name"], artifact="drive.md",
+                   sessions=[{k: res.get(k) for k in ("role", "session_id", "subtype", "rounds", "peak_ctx", "cost_usd", "wall_s", "capped")}])
+        counts = "%d shown, %d failed, %d left manual" % tuple(len(found[k]) for k in ("shown", "failed", "manual"))
+        with self.mu:
+            self.b["drive"] = {"line": "%s; evidence in %s" % (counts if ok else "no report, see drive.md", evidence),
+                               "failed": found["failed"]}
+            self.save()
 
     def epic_gaps(self, slot):
         """Every subtask's gaps, for the one comment an epic's ticket gets."""
@@ -1204,7 +1280,8 @@ class Batch:
         tip = self.tip()
         self.move(slot, tip)
         dest = os.path.join(slot["path"], self.cfg["archive_dir"])
-        done = json.loads(core._capture(wf_manifest.main, ["archive", "--run-dir", self.run_dir, "--archive-dir", dest, "--keep", "graph.json"]))
+        done = json.loads(core._capture(wf_manifest.main, ["archive", "--run-dir", self.run_dir, "--archive-dir", dest,
+                                                           "--keep", "graph.json", "drive.md"]))
         git(slot["path"], "add", "--", done["archived"])
         subject = core.commit_subject(self.b.get("prefix") or "", "Record the epic %s" % self.m["id"])
         git(slot["path"], "commit", "-q", "-m", subject, env=commit_env())
@@ -1295,6 +1372,10 @@ class Batch:
             print("%s: %s" % (head, detail))
         if b.get("tracker"):
             print("Tracker: %s" % "; ".join(b["tracker"]))
+        if b.get("drive"):
+            print("Drive: %s" % b["drive"]["line"])
+            for line in b["drive"]["failed"]:
+                print("Drive failed: %s" % line[2:])
         if b.get("sweep"):
             print("Sweep: %s" % b["sweep"])
         print("Gate wait: %s" % ", ".join("%s %ss merged, %ss own" % (s["name"], s["gate_wait_s"], s.get("run_gate_wait_s", 0)) for s in b["slots"]))
@@ -1324,6 +1405,10 @@ class Batch:
         done = False
         if not self.b.get("halted") and self.subs and all(s["status"] in ("merged", "closed") for s in self.subs):
             if self.b["stage"] == "waves" and self.final_gate():
+                self.b["stage"] = "drive"
+                self.save()
+            if self.b["stage"] == "drive":
+                self.epic_drive()
                 self.b["stage"] = "tickets"
                 self.save()
             if self.b["stage"] == "tickets" and self.tickets_epic():

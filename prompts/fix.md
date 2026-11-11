@@ -13,7 +13,8 @@ Brief: `{brief}`. Findings: `{findings}`. Changed files so far:
   is that the spec and the product disagree: return `BLOCKED: <what the spec requires and what the
   product does>`.
 - Inner loop: `{test}` with `--class <Name>` for the failing classes; raw `dotnet build`/`dotnet
-  test` are refused. The driver re-runs the whole gate after you return.
+  test` are refused. The driver re-runs the whole gate after you return. Fix every failure a run
+  reports before the next run, and name no Smoke class you did not edit.
 - Fix root causes, the smallest diff that does it. Do not commit.
 
 If you are told to wrap up, stop and return what you have.

@@ -20,6 +20,9 @@ leaves out: read the range a criterion needs, never the whole spec.
   `dotnet build`/`dotnet test` are refused. Do not run the full suite: the driver runs the gate
   when you return, and a red gate comes back to a fix agent with its log. Batch independent
   reads and edits into one message.
+- **Each run costs a build and a fixture start.** Read every failure a run reports and fix them
+  all before the next run; never re-run to learn one more. A Smoke class is the gate's, not the
+  inner loop's: do not name one with `--class` unless you wrote or edited it.
 - **The test rule.** A task's tests are the plan's Verification map and nothing more, or, with no
   plan, one scenario test per criterion story. Extend an existing scenario before adding a method.
   A branch gets no test unless a criterion names it. The brief's rules digest says where tests go.

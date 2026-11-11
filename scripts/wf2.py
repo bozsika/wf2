@@ -69,15 +69,22 @@ DEFAULTS = {
         "decompose": {"model": "opus", "effort": "medium"},
         "merge": {"model": "opus", "effort": "medium"},
         "spec": {"model": "sonnet", "effort": "medium"},
+        "drive": {"model": "sonnet", "effort": "medium"},
     },
     # Rounds per agent; 0 records only. Hard ceiling is twice the cap, or `uncapped_ceiling`.
     "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0, "decompose": 40, "merge": 0},
     "uncapped_ceiling": 500,
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
-    "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
+    # `final`: commands only an epic's final gate runs, after its tests; they make it run even when
+    # no spec names a gate-extra class.
+    "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None, "final": [],
              "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": []},
+    # `build` may take {args}, the same `--class` list `run` gets, to build only what they need.
     "test": {"build": None, "run": None, "host_build": None},
+    # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,
+    # which runs `gate.drive`. `drive_docs`: the docs that agent reads before authoring its spec.
+    "epic": {"drive": False, "drive_docs": []},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that
@@ -623,10 +630,11 @@ def commit_subject(prefix, subject, limit=72):
 
 
 # ---------------------------------------------------------------- gate
-def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive=False, scoped=False):
+def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive=False, scoped=False, final=False):
     """The gate's commands in order: checks, build, path-triggered ones (the host boots slowly right
-    after a sharded run, so before the tests), drive, tests. `scoped` swaps in gate.tests_after_fix
-    when the config has one."""
+    after a sharded run, so before the tests), drive, tests, and for an epic's final gate gate.final.
+    `scoped` swaps in gate.tests_after_fix when the config has one. A final gate with no class to
+    name has no tests step: the last wave gate ran them on this tree."""
     g = cfg["gate"]
     steps = [("check", c) for c in g["always"]]
     if g["build"]:
@@ -637,10 +645,12 @@ def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive
     if drive and g["drive"]:
         steps.append(("drive", g["drive"].format(run=run_dir or ".")))
     tests = (g.get("tests_after_fix") if scoped else None) or g["tests"]
-    if tests:
+    if tests and (changed or classes or not final):
         batches = changed_batches(changed)
         batches[-1] = (batches[-1] + " " + " ".join("--class %s" % shlex.quote(c) for c in classes)).strip()
         steps += [("tests", tests.format(args=args)) for args in batches]
+    if final:
+        steps += [("final", c) for c in g["final"]]
     return steps
 
 
@@ -670,7 +680,7 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
     with (sweep_lock(cfg) if final else lock("gate")) as waited:
         wait += waited
         try:
-            for kind, cmd in gate_plan(cfg, changed, classes, run_dir, force_by_path, drive, scoped):
+            for kind, cmd in gate_plan(cfg, changed, classes, run_dir, force_by_path, drive, scoped, final):
                 if kind == "build":
                     with lock("build") as w:
                         wait += w
@@ -1442,15 +1452,15 @@ def cmd_test(cfg, a):
     run = os.environ.get("WF2_RUN") or "."
     log = os.path.join(run, "last-test.log")
     open(log, "w", encoding="utf-8").close()
+    args = " ".join("--class %s" % shlex.quote(c) for c in a.cls)
     if cfg["test"]["build"]:
         with lock("build"):
-            res = wf_verify.run_cmd(cfg["test"]["build"], log)
+            res = wf_verify.run_cmd(cfg["test"]["build"].replace("{args}", args), log)
         if res["exit"] != 0:
             errors = [ln for ln in log_tail(log, 400).splitlines() if ": error " in ln]
             print("\n".join(dict.fromkeys(errors)) or log_tail(log, 30))
             print("wf2 test: build failed; log %s" % log)
             return 1
-    args = " ".join("--class %s" % shlex.quote(c) for c in a.cls)
     res = wf_verify.run_cmd(cfg["test"]["run"].format(args=args), log)
     fails = [ln.strip() for ln in log_tail(log, 4000).splitlines() if re.match(r"\s*Failed ", ln)]
     print("\n".join(dict.fromkeys(fails)))
