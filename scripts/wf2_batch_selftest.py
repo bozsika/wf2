@@ -867,6 +867,29 @@ def test_linear_epic(td):
     assert "Browser drive" not in repo.prompt("HER-9-s1.retrieve") and "Drive:" not in r.stdout, "no epic.drive, no drive"
 
 
+def test_merge_by_path_only(td):
+    """With gate.merge_all_paths off a merged gate fires a by_path rule only when the wave's paths match it."""
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
+                          {"n": 2, "title": "B", "spec": "subtasks/2/spec.md", "deps": [1], "tier": "simple"},
+                          {"n": 3, "title": "C", "spec": "subtasks/3/spec.md", "deps": [2], "tier": "simple"}]}
+    write = {"{run}/subtasks/%d/spec.md" % n: "# Part %d\n## Issue\ni\n## Success criteria\n- c\n" % n for n in range(1, 4)}
+    write["{run}/graph.json"] = json.dumps(graph)
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]}}
+    for n, path in ((1, "Hosts/h.txt"), (2, "f2.txt"), (3, "f3.txt")):
+        script["HER-9-s%d" % n] = {"build": [build({path: "%d\n" % n}, "Add part %d" % n)]}
+    repo = Repo(td, "bypath", script, slots=1, cfg={"gate": {"merge_all_paths": False}})
+    write_epic_spec(repo)
+    r = repo.driver("epic", "epic.md", "--slots", "1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
+    tips = [s["merged"] for s in sorted(m["subtasks"], key=lambda s: s["n"])]
+    assert m["batch"]["wave"] == 3 and len([p for p in m["phases"] if p["phase"] == "merge-gate"]) == 3, m["phases"]
+    smokes = repo.smokes()
+    assert tips[0] in smokes, "the wave that touched Hosts/ still boots on its merged tree"
+    assert tips[1] not in smokes and tips[2] not in smokes, "no forced boot on a wave whose paths match no rule"
+    assert len(smokes) == 2, "one boot in subtask 1's own gate, one on its merged tree: %s" % smokes
+
+
 def test_epic_drive(td):
     """With epic.drive the subtasks are told to leave their browser checks, and one drive agent takes
     them all on the merged tree: its report is recorded, what it edited is not. gate.final runs once,
@@ -1772,7 +1795,7 @@ def main():
             wf_verify.shutil.which = real
     wf2_hooks.selftest()
     tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_two_slot_queue, test_integration_unchecked, test_conflict_parks,
-             test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_epic_drive, test_resume_queue,
+             test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_merge_by_path_only, test_epic_drive, test_resume_queue,
              test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
              test_unmerged_tip_refused,
              test_parked_kept, test_agent_commit_not_merged, test_ticket_once, test_ticket_failed, test_orphan_merge_agent, test_agent_moves_head,

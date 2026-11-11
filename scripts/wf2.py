@@ -77,9 +77,11 @@ DEFAULTS = {
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
     # `final`: commands only an epic's final gate runs, after its tests; they make it run even when
-    # no spec names a gate-extra class.
+    # no spec names a gate-extra class. `merge_all_paths`: a merged-tree gate fires every by_path rule,
+    # whatever the merge changed; off, it fires only the rules its changed paths match.
     "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None, "final": [],
-             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": []},
+             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": [],
+             "merge_all_paths": True},
     # `build` may take {args}, the same `--class` list `run` gets, to build only what they need.
     "test": {"build": None, "run": None, "host_build": None},
     # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,

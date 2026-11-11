@@ -739,15 +739,19 @@ class Batch:
         return [n for n in names if not n.startswith(arch)]
 
     def gate(self, slot, changed, classes=(), final=False):
-        """`wf2 gate` on the slot's tree, with the smoke unless it is the final gate. The process takes
-        gate.lock itself: its wait lands on the slot and the phase record."""
+        """`wf2 gate` on the slot's tree. A merged gate fires every by_path rule (the smoke) unless
+        gate.merge_all_paths is off, which leaves the rules its changed paths match; the final gate fires
+        none. The process takes gate.lock itself: its wait lands on the slot and the phase record."""
         with self.mu:
             k = sum(1 for p in self.m["phases"] if p["phase"] in ("merge-gate", "final-gate")) + 1
         listing = os.path.join(self.run_dir, "gate-%d-changed.txt" % k)
         with open(listing, "w", encoding="utf-8") as f:
             f.write("\n".join(changed))
         argv = [sys.executable, WF2, "gate", "--changed-from", listing, "--hold", slot_lock(slot)]
-        argv += ["--final"] if final else ["--all-paths"]
+        if final:
+            argv.append("--final")
+        elif self.cfg["gate"]["merge_all_paths"]:
+            argv.append("--all-paths")
         for c in classes:
             argv += ["--class", c]
         started = wf_manifest.now()
