@@ -1169,6 +1169,8 @@ class Batch:
             self.wake.clear()
 
     def loop_epic(self):
+        if self.cfg["epic"]["merge"] == "each":
+            return self.loop_epic_each()
         while True:
             self.join()
             built = [s for s in self.subs if s["status"] == "built"]
@@ -1193,6 +1195,44 @@ class Batch:
             with self.mu:
                 for slot, sub in zip(free, ready):
                     self.start(slot, sub, "start")
+
+    def loop_epic_each(self):
+        """`epic.merge` "each": a built subtask merges in its own freed slot while its siblings keep
+        running, and whatever that made ready starts at once. A halt waits for the running ones to
+        end: what they build stays `built` for the resume to merge."""
+        while True:
+            with self.mu:
+                built = [s for s in self.subs if s["status"] == "built" and s["n"] not in self.active]
+                if built and self.slot_named(min(built, key=lambda s: s["n"])["slot"]).get("held") and not self.free_slots():
+                    # finish_wave would need another free slot; one frees when a running job ends.
+                    built = []
+            if built and not self.b.get("halted"):
+                try:
+                    self.finish_wave(built)
+                except PublishError as e:
+                    for s in built:
+                        if s["status"] == "merging":
+                            s["status"] = "built"
+                    self.halt("the integration branch did not take merge %d: %s" % (self.b["wave"], e))
+                except SlotRefused as e:
+                    self.halt("slot %s %s at a merge" % (e.slot["name"], e.why))
+            self.cascade()
+            if self.b.get("halted"):
+                self.join()
+                return
+            if built:
+                continue
+            with self.mu:
+                if any(s["status"] == "built" and s["n"] not in self.active for s in self.subs):
+                    # Built since the check above: its slot looks free, but its merge comes first.
+                    continue
+                free, ready = self.free_slots(), self.ready()
+                for slot, sub in zip(free, ready):
+                    self.start(slot, sub, "start")
+                if not self.busy:
+                    return
+            self.wake.wait(1)
+            self.wake.clear()
 
     def final_gate(self):
         """Every subtask's evidence classes on the combined tree, then the project's gate.final commands.

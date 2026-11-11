@@ -86,7 +86,9 @@ DEFAULTS = {
     "test": {"build": None, "run": None, "host_build": None},
     # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,
     # which runs `gate.drive`. `drive_docs`: the docs that agent reads before authoring its spec.
-    "epic": {"drive": False, "drive_docs": []},
+    # `merge`: "wave" merges once every running subtask has ended; "each" merges a subtask as soon as
+    # it is built, while its siblings keep running, and starts what that made ready.
+    "epic": {"drive": False, "drive_docs": [], "merge": "wave"},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that

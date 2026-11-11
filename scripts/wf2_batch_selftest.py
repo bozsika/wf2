@@ -1221,6 +1221,60 @@ def test_epic_beside_queue(td):
     assert sorted(repo.tickets()) == ["HER-1", "HER-9"]
 
 
+def each_graph():
+    """1 and 2 independent, 3 needs only 2."""
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
+                          {"n": 2, "title": "B", "spec": "subtasks/2/spec.md", "deps": [], "tier": "simple"},
+                          {"n": 3, "title": "C", "spec": "subtasks/3/spec.md", "deps": [2], "tier": "simple"}]}
+    write = {"{run}/subtasks/%d/spec.md" % n: "# Part %d\n## Issue\ni\n## Success criteria\n- c\n" % n for n in range(1, 4)}
+    write["{run}/graph.json"] = json.dumps(graph)
+    return {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]}}
+
+
+def test_epic_merge_each(td):
+    """With epic.merge "each" a subtask merges while its sibling still runs, and its dependent starts
+    at once: subtask 1 finishes only after 3 started, which a wave would never allow. 1's late commit
+    is picked onto the moved tip, and its conflict there gets the merge agent."""
+    script = each_graph()
+    script.update({"HER-9-s1": {"build": [build({"shared.txt": "one\nA\nthree\n"}, "Change a", wait=["s3-started"])]},
+                   "HER-9-s2": {"build": [build({"shared.txt": "one\nB\nthree\n"}, "Change b")]},
+                   "HER-9-s3": {"build": [build({"c.txt": "c\n"}, "Add c", mark="s3-started")]},
+                   "merge-HER-9-s1": {"merge": [{"result": "DONE\nkept both", "write": {"shared.txt": "one\nB\nA\nthree\n"}}]}})
+    repo = Repo(td, "mergeeach", script, slots=2, cfg={"epic": {"merge": "each"}})
+    write_epic_spec(repo)
+    r = repo.driver("epic", "epic.md", "--slots", "2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.git("show", "main:shared.txt").splitlines() == ["one", "B", "A", "three"]
+    assert repo.has("c.txt") and repo.tickets() == ["HER-9"]
+    m = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
+    subs = {s["n"]: s for s in m["subtasks"]}
+    assert check_ancestor(repo, subs[2]["merged"], subs[3]["merged"]), "3 built on 2's merge"
+    assert not check_ancestor(repo, subs[1]["merged"], subs[3]["merged"]), "3 did not wait for 1"
+    assert m["batch"]["wave"] == 3, "one merge per subtask"
+    assert "stopped on conflicts in: shared.txt" in repo.prompt("merge-HER-9-s1.merge")
+
+
+def test_epic_merge_each_resume(td):
+    """Killed while 1 and 3 still run and 2 is merged: the resume merges both and finishes the epic."""
+    script = each_graph()
+    script.update({"HER-9-s1": {"build": [build({"a.txt": "a\n"}, "Add a", mark="s1-started", wait=["go"])]},
+                   "HER-9-s2": {"build": [build({"b.txt": "b\n"}, "Add b")]},
+                   "HER-9-s3": {"build": [build({"c.txt": "c\n"}, "Add c", mark="s3-started", wait=["go"])]}})
+    repo = Repo(td, "mergeeachresume", script, slots=2, cfg={"epic": {"merge": "each"}})
+    write_epic_spec(repo)
+    driver = repo.spawn("epic", "epic.md", "--slots", "2")
+    wait_for(lambda: os.path.exists(os.path.join(repo.td, "s1-started")) and os.path.exists(os.path.join(repo.td, "s3-started")), "1 and 3 running")
+    wait_for(lambda: all(s.get("pid") for n, s in enumerate(repo.manifest("HER-9")["subtasks"]) if n != 1), "the run pids")
+    subs = {s["n"]: s for s in repo.manifest("HER-9")["subtasks"]}
+    assert subs[2]["status"] == "merged", subs
+    kill_driver(driver)
+    open(os.path.join(repo.td, "go"), "w").close()
+    wait_for(lambda: not wf_verify._alive(subs[1]["pid"]) and not wf_verify._alive(subs[3]["pid"]), "the orphan runs")
+    r = repo.driver("resume", repo.batch_dir("HER-9"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert all(repo.has(f) for f in ("a.txt", "b.txt", "c.txt")) and repo.tickets() == ["HER-9"]
+
+
 def test_epic_dirty_resume(td):
     """Killed during a wave's merged gate: a sibling's slot, untouched by the merge, is not wiped."""
     graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
@@ -1892,7 +1946,7 @@ def main():
     wf2_hooks.selftest()
     tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_two_slot_queue, test_integration_unchecked, test_conflict_parks,
              test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_merge_by_path_only, test_epic_drive, test_resume_queue,
-             test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_side_by_side, test_epic_beside_queue, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
+             test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_side_by_side, test_epic_beside_queue, test_epic_merge_each, test_epic_merge_each_resume, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
              test_unmerged_tip_refused,
              test_parked_kept, test_agent_commit_not_merged, test_ticket_once, test_ticket_failed, test_orphan_merge_agent, test_agent_moves_head,
              test_unresolved_conflicts, test_empty_pick, test_publish_refused, test_settle_publishing,
