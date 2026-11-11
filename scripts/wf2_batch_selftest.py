@@ -1126,6 +1126,101 @@ def test_waiting_on_merge(td):
     assert driver.returncode == 0, output
 
 
+MERGE_HOLDER = """import os, sys, time
+sys.path.insert(0, %r)
+import wf2
+with wf2.lock(sys.argv[1]):
+    open(sys.argv[2], "w").close()
+    while not os.path.exists(sys.argv[3]):
+        time.sleep(0.05)
+""" % SCRIPTS
+
+
+def test_side_by_side(td):
+    """A second batch takes the slots the first does not own and runs beside it; a batch holds
+    merge-<integration> from its merge through its gate, and one that finds it taken waits its turn."""
+    script = {"HER-%d" % n: {"build": [build({"%s.txt" % c: "%s\n" % c}, "Add %s" % c)]} for n, c in enumerate("abcd", 1)}
+    repo = Repo(td, "sidebyside", script, slots=3)
+    for t in script:
+        repo.spec(t)
+    runs = os.path.join(repo.root, ".claude/wf/runs")
+
+    def queues():
+        return sorted(d for d in os.listdir(runs) if d.startswith("queue-"))
+
+    def load(name):
+        return wf_manifest.load(os.path.join(runs, name))
+
+    hold = os.path.join(repo.root, "hold-gate")
+    open(hold, "w").close()
+    first = repo.spawn("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: repo.smokes(), "the first batch's merged gate")
+    a = queues()[0]
+    assert repo.held_lock("merge-main"), "the merge turn lasts through the merged gate"
+    second = repo.spawn("queue", "HER-2", "HER-3", "--slots", "2", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: len(queues()) == 2 and load(queues()[1])["batch"]["slots"], "the second batch")
+    b = queues()[1]
+    assert [s["name"] for s in load(a)["batch"]["slots"]] == ["slot-a"]
+    assert [s["name"] for s in load(b)["batch"]["slots"]] == ["slot-b", "slot-c"], "the second batch takes the free slots"
+    os.remove(hold)
+    for proc in (first, second):
+        output = proc.communicate(timeout=240)[0]
+        proc.stdout.close()
+        assert proc.returncode == 0, output
+    assert all(repo.has(f) for f in ("a.txt", "b.txt", "c.txt")) and sorted(repo.tickets()) == ["HER-1", "HER-2", "HER-3"]
+    assert len(repo.log()) == 4, "three commits in a line on the seed: %s" % repo.log()
+
+    holder = os.path.join(repo.td, "merge_holder.py")
+    with open(holder, "w", encoding="utf-8") as f:
+        f.write(MERGE_HOLDER)
+    taken, go = os.path.join(repo.td, "merge-taken"), os.path.join(repo.td, "merge-go")
+    other = subprocess.Popen([sys.executable, holder, "merge-main", taken, go], cwd=repo.root)
+    wait_for(lambda: os.path.exists(taken), "the merge lock taken elsewhere")
+    third = repo.spawn("queue", "HER-4", "--slots", "1", "--tier", "simple", "--no-sweep")
+    wait_for(lambda: len(queues()) == 3 and repo.sub(load(queues()[2]), "HER-4")["status"] == "built", "HER-4 built")
+    time.sleep(1)
+    assert repo.sub(load(queues()[2]), "HER-4")["status"] == "built" and not repo.has("d.txt"), "it merged without its turn"
+    open(go, "w").close()
+    output = third.communicate(timeout=240)[0]
+    third.stdout.close()
+    other.wait(timeout=60)
+    assert third.returncode == 0, output
+    assert repo.has("d.txt") and "HER-4" in repo.tickets()
+    assert load(queues()[2])["batch"]["slots"][0]["gate_wait_s"] > 0, "the wait for the turn is on the slot"
+
+
+def test_epic_beside_queue(td):
+    """An epic's wave built before another batch published: it is picked onto the new tip, gated and
+    published there, and the next subtask starts from both."""
+    graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
+                          {"n": 2, "title": "B", "spec": "subtasks/2/spec.md", "deps": [1], "tier": "simple"}]}
+    write = {"{run}/subtasks/%d/spec.md" % n: "# Part %d\n## Issue\ni\n## Success criteria\n- c\n" % n for n in (1, 2)}
+    write["{run}/graph.json"] = json.dumps(graph)
+    script = {"HER-9": {"decompose": [{"write": write, "result": "DECOMPOSED"}]},
+              "HER-9-s1": {"build": [build({"f1.txt": "1\n"}, "Add part 1", mark="s1-started", wait=["HER-1.merged"])]},
+              "HER-9-s2": {"build": [build({"f2.txt": "2\n"}, "Add part 2")]},
+              "HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]}}
+    repo = Repo(td, "epicbeside", script, slots=2)
+    repo_config_touch(repo)
+    write_epic_spec(repo)
+    repo.spec("HER-1")
+    epic = repo.spawn("epic", "epic.md", "--slots", "1")
+    wait_for(lambda: os.path.exists(os.path.join(repo.td, "s1-started")), "the epic's first subtask running")
+    r = repo.driver("queue", "HER-1", "--slots", "1", "--tier", "simple", "--no-sweep")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [s["name"] for s in repo.manifest()["batch"]["slots"]] == ["slot-b"], "the queue took the slot the epic left"
+    queued = repo.sub(repo.manifest(), "HER-1")["merged"]
+    output = epic.communicate(timeout=240)[0]
+    epic.stdout.close()
+    assert epic.returncode == 0, output
+    assert all(repo.has(f) for f in ("a.txt", "f1.txt", "f2.txt"))
+    m = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
+    subs = {s["n"]: s for s in m["subtasks"]}
+    assert subs[1]["merged"] != subs[1]["commit"], "the wave was picked onto the other batch's commit"
+    assert check_ancestor(repo, queued, subs[1]["merged"]) and check_ancestor(repo, subs[1]["merged"], subs[2]["merged"])
+    assert sorted(repo.tickets()) == ["HER-1", "HER-9"]
+
+
 def test_epic_dirty_resume(td):
     """Killed during a wave's merged gate: a sibling's slot, untouched by the merge, is not wiped."""
     graph = {"subtasks": [{"n": 1, "title": "A", "spec": "subtasks/1/spec.md", "deps": [], "tier": "simple"},
@@ -1514,8 +1609,9 @@ def test_unresolved_conflicts(td):
     script = {"HER-1": {"build": [build({"shared.txt": "one\nA\nthree\n"}, "Change a")]},
               "HER-2": {"build": [build({"shared.txt": "one\nB\nthree\n"}, "Change b", wait=["HER-1.merged"])]},
               "merge-HER-2": {"merge": [{"write": {"shared.txt": "<<<<<<< ours\nA\n=======\nB\n>>>>>>> theirs\n"}, "result": "DONE\nresolved"}]},
-              "HER-3": {"build": [dict(build({"c.txt": "c\n"}, "Remove seed"), delete=["seed.txt"])]},
-              "HER-4": {"build": [build({"seed.txt": "changed\n"}, "Change seed", wait=["HER-3.merged"])]},
+              # HER-4 must start from a tip that still has seed.txt: HER-3 holds back until it has.
+              "HER-3": {"build": [dict(build({"c.txt": "c\n"}, "Remove seed", wait=["HER-4.started"]), delete=["seed.txt"])]},
+              "HER-4": {"build": [build({"seed.txt": "changed\n"}, "Change seed", mark="HER-4.started", wait=["HER-3.merged"])]},
               "merge-HER-4": {"merge": [{"result": "DONE\nresolved"}]}}
     repo = Repo(td, "unresolved", script, slots=2)
     repo_config_touch(repo)
@@ -1796,7 +1892,7 @@ def main():
     wf2_hooks.selftest()
     tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_two_slot_queue, test_integration_unchecked, test_conflict_parks,
              test_red_merged_gate, test_halt_on_dirty, test_stopped_run, test_fan_epic, test_epic_conflict, test_linear_epic, test_merge_by_path_only, test_epic_drive, test_resume_queue,
-             test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
+             test_resume_mid_gate, test_resume_epic, test_gate_dirt_refused, test_waiting_on_merge, test_side_by_side, test_epic_beside_queue, test_epic_dirty_resume, test_epic_gate_dirt, test_gate_litter,
              test_unmerged_tip_refused,
              test_parked_kept, test_agent_commit_not_merged, test_ticket_once, test_ticket_failed, test_orphan_merge_agent, test_agent_moves_head,
              test_unresolved_conflicts, test_empty_pick, test_publish_refused, test_settle_publishing,

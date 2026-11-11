@@ -9,7 +9,8 @@ The merged tree is built in a freed slot, on the slot's own branch, and the inte
 moves to it once its gate is green and the tree is still what the gate saw: the integration branch
 never holds a red tree and other slots never start from one. A driver owns its slots for its whole
 life through `own-<slot>` locks; `slot-<slot>` covers each process working in one, and a killed
-process's live child keeps that lock taken.
+process's live child keeps that lock taken. A new batch takes slots no driver owns, so batches run
+side by side; `merge-<integration>` gives each its turn to merge, gate and publish.
 
 All state is the batch's manifest (`subtasks` plus `batch`), saved on every transition. A run's own
 manifest and the slot's HEAD say how far a run got, which is what makes a killed driver recoverable."""
@@ -151,6 +152,10 @@ def slot_lock(slot):
 
 def owner_locks(slots):
     return ["own-" + s["name"] for s in slots]
+
+
+def merge_lock(integration):
+    return "merge-" + re.sub(r"[^A-Za-z0-9_-]", "_", integration)
 
 
 def contained(root, sha, ref):
@@ -772,6 +777,16 @@ class Batch:
                    failed=res.get("failed"))
         return res
 
+    @contextlib.contextmanager
+    def merge_turn(self, slot):
+        """One driver at a time merges onto the integration branch, from reading its tip to moving it:
+        another batch's publish in between would leave this one's gated tree on a tip that is gone.
+        The wait counts as the slot's gate wait."""
+        with core.lock(merge_lock(self.b["integration"])) as waited:
+            with self.mu:
+                slot["gate_wait_s"] = round(slot["gate_wait_s"] + waited, 1)
+            yield
+
     def publish(self, new, expect, picked):
         """Move the integration branch to a gated tree. The pending record lets resume tell whether a
         driver killed around this point got it through."""
@@ -957,7 +972,8 @@ class Batch:
             with self.merge_mu:
                 with self.mu:
                     slot["gate_wait_s"] = round(slot["gate_wait_s"] + time.monotonic() - t0, 1)
-                kind, detail = self.merge_and_gate(slot, sub)
+                with self.merge_turn(slot):
+                    kind, detail = self.merge_and_gate(slot, sub)
             if kind == "merged":
                 self.say("%s merged at %s" % (self.label(sub), detail[:8]))
                 self.close_sub(slot, sub)
@@ -1091,6 +1107,10 @@ class Batch:
         slot = self.slot_named(built[0]["slot"])
         if slot.get("held"):
             slot = self.free_slots()[0]
+        with self.merge_turn(slot):
+            self.publish_wave(slot, built)
+
+    def publish_wave(self, slot, built):
         tip = self.tip()
         self.take(slot, tip)
         with self.mu:
@@ -1281,25 +1301,26 @@ class Batch:
         if not self.cfg["archive_dir"] or not self.free_slots():
             return None
         slot = self.free_slots()[0]
-        tip = self.tip()
-        self.move(slot, tip)
-        dest = os.path.join(slot["path"], self.cfg["archive_dir"])
-        done = json.loads(core._capture(wf_manifest.main, ["archive", "--run-dir", self.run_dir, "--archive-dir", dest,
-                                                           "--keep", "graph.json", "drive.md"]))
-        git(slot["path"], "add", "--", done["archived"])
-        subject = core.commit_subject(self.b.get("prefix") or "", "Record the epic %s" % self.m["id"])
-        git(slot["path"], "commit", "-q", "-m", subject, env=commit_env())
-        head = out(slot["path"], "rev-parse", "HEAD")
-        co = next((p for p, br in worktrees(self.root) if br == self.b["integration"]), None)
-        try:
-            if co:
-                git(co, "merge", "-q", "--ff-only", head)
-            else:
-                git(self.root, "update-ref", "refs/heads/" + self.b["integration"], head, tip)
-        except GitError as e:
-            # The run dir is gone: this commit is the only copy of the record.
-            kept = free_branch(self.root, "parked/%s-record" % self.m["id"], head)
-            return "not on %s, kept on %s: %s" % (self.b["integration"], kept, e)
+        with self.merge_turn(slot):
+            tip = self.tip()
+            self.move(slot, tip)
+            dest = os.path.join(slot["path"], self.cfg["archive_dir"])
+            done = json.loads(core._capture(wf_manifest.main, ["archive", "--run-dir", self.run_dir, "--archive-dir", dest,
+                                                               "--keep", "graph.json", "drive.md"]))
+            git(slot["path"], "add", "--", done["archived"])
+            subject = core.commit_subject(self.b.get("prefix") or "", "Record the epic %s" % self.m["id"])
+            git(slot["path"], "commit", "-q", "-m", subject, env=commit_env())
+            head = out(slot["path"], "rev-parse", "HEAD")
+            co = next((p for p, br in worktrees(self.root) if br == self.b["integration"]), None)
+            try:
+                if co:
+                    git(co, "merge", "-q", "--ff-only", head)
+                else:
+                    git(self.root, "update-ref", "refs/heads/" + self.b["integration"], head, tip)
+            except GitError as e:
+                # The run dir is gone: this commit is the only copy of the record.
+                kept = free_branch(self.root, "parked/%s-record" % self.m["id"], head)
+                return "not on %s, kept on %s: %s" % (self.b["integration"], kept, e)
         for s in self.b["slots"]:
             if not s.get("held"):
                 with contextlib.suppress(SlotRefused):
@@ -1514,11 +1535,15 @@ def preflight(slots, integration, root, skip=(), keep=()):
 
 
 def pick_slots(cfg, a, root):
+    """The first `wanted` slots no other driver owns, so batches run side by side on disjoint slots.
+    With too few free it is the first ones as configured: the claim then names the one in use."""
     wanted = a.slots or cfg["slots"]["default"]
     defs = cfg["slots"]["defs"]
     if wanted > len(defs):
         raise SystemExit("wf2: %d slots asked for, %d defined under wf2.slots.defs" % (wanted, len(defs)))
-    return [slot_from_def(d, root) for d in defs[:wanted]]
+    slots = [slot_from_def(d, root) for d in defs]
+    free = [s for s in slots if not core.held("own-" + s["name"])]
+    return (free if len(free) >= wanted else slots)[:wanted]
 
 
 def new_batch(cfg, a, kind, run_dir, spec, slots, integration, root, subs, **extra):
@@ -1552,8 +1577,14 @@ def cmd_queue(cfg, a):
         if problem:
             print("Outcome: halted before any ticket. %s" % problem)
             return 2
-        run_dir = fwd(os.path.abspath(os.path.join(root, ".claude/wf/runs", "queue-%s" % time.strftime("%Y%m%d-%H%M%S"))))
-        os.makedirs(run_dir)
+        while True:
+            run_dir = fwd(os.path.abspath(os.path.join(root, ".claude/wf/runs", "queue-%s" % time.strftime("%Y%m%d-%H%M%S"))))
+            try:
+                os.makedirs(run_dir)
+                break
+            except FileExistsError:
+                # Another queue started in this second: the name is the batch's id and its lock.
+                time.sleep(1)
         subs = [{"n": i + 1, "token": t, "deps": [], "status": "pending"} for i, t in enumerate(a.tickets)]
         return new_batch(cfg, a, "queue", run_dir, "-", slots, integration, root, subs).run()
 
