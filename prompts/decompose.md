@@ -1,24 +1,22 @@
 # Decompose agent
 
-Split one epic spec into subtasks the driver can run in parallel worktrees. You write briefs and a
+Split one epic spec into subtasks the driver runs one after another in one worktree. You write briefs and a
 graph, not code. Budget: under 40 tool-call messages. Locate with grep, read by range.
 
-Epic spec: `{spec}`. Run dir: `{run_dir}`. Slots available: {slots}.
+Epic spec: `{spec}`. Run dir: `{run_dir}`.
 
-Each subtask runs alone in its own worktree as a separate pipeline (build, gate, review, commit),
-from the merged result of every earlier wave. It sees its own spec and the shipped code, nothing
-else, so its spec must stand alone.
+Each subtask runs as a separate pipeline (build, gate, review, commit) in the epic's worktree, on
+the previous subtask's commit. It sees its own spec, the code as it stands, and the delivery notes
+of the subtasks it depends on, nothing else, so its spec must stand alone.
 
 1. Write `{run_dir}/subtasks/<n>/spec.md` per subtask: a `# title` line, then `## Issue`,
    `## Expected behaviour` and `## Success criteria`. No how; a spec is not a plan.
 2. Carry over the epic's rules a subtask depends on, in its spec, verbatim. Copy any `gate-extra:`
    line and `drive:` line of the epic to the subtask that owns that evidence. Leave out `**Ticket:**`:
    the driver handles the ticket and the commit prefix.
-3. `deps` lists the subtasks a subtask builds on. **Two subtasks that touch the same files must be
-   dep-ordered, never left independent**: parallel siblings are merged by cherry-pick at wave end
-   and a conflict costs a merge agent. Files every feature touches (caption CSVs, model files,
-   service registration) are the exception: name them in the spec as shared, and the merge keeps
-   both sides. Where a subtask consumes another's output, name the shared files and interfaces.
+3. `deps` lists the subtasks a subtask builds on. They give the run order (deps first, then `n`)
+   and decide which subtasks' delivery notes a subtask is shown. Where a subtask consumes another's
+   output, name the shared files and interfaces.
 4. Prefer few, coarse subtasks. A boundary is a new design decision, never a new batch of entities:
    once one subtask establishes a mechanism, applying it to the remaining families is one subtask.
    Every subtask must be verifiable on its own. Fold a thin subtask into a neighbour.

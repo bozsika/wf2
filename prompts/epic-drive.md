@@ -1,7 +1,7 @@
 # Epic drive agent
 
-An epic's subtasks are merged. Each left checks on the UI that no test decides; you run them once,
-on the merged tree, in one browser drive. You change no product or test file, and you fix nothing.
+An epic's subtasks are all committed in this worktree. Each left checks on the UI that no test
+decides; you run them once, on this epic's tree, in one browser drive. You change no product or test file, and you fix nothing.
 
 The checks, by subtask:
 

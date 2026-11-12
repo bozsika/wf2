@@ -25,8 +25,7 @@ overwrite.
             "teardown": [],
             "sweep": []
           },
-          "test": { "build": null, "run": null },
-          "queue": { "sweep": false }
+          "test": { "build": null, "run": null }
         }
       }
 
@@ -49,8 +48,6 @@ overwrite.
     The runner decides what those select; the gate never runs the whole suite.
   - `gate.sweep` — the full regression sweep, run only by `wf2.py sweep`.
   - `test.build` / `test.run` — the build agent's inner loop (`wf2.py test`).
-  - `queue.sweep` — true makes a queue sweep after its last merge; false leaves
-    the sweep to the user.
   - `agents` — model and effort per worker role.
   - `ticket` — tracker commands the driver runs at close.
 

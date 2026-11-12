@@ -1,10 +1,11 @@
 ---
-description: Resume a wf2 run, queue or epic that stopped (capped, red gate, crash)
+description: Resume a wf2 run or batch that stopped (capped, red gate, crash)
 argument-hint: <run-id> [--retry]
 ---
 
-`$ARGUMENTS` is a run id under `.claude/wf/runs/`, optionally followed by `--retry` (a queue or
-epic: also retry its stopped and parked items). Run this as ONE Bash call with
+`$ARGUMENTS` is a run id under `.claude/wf/runs/`, optionally followed by `--retry` (a batch: also
+retry its stopped, skipped and failed items, and merge each parked branch again, with whatever a
+human committed on it). An epic's run id resumes the batch it is in. Run this as ONE Bash call with
 `run_in_background: true`; the driver needs nothing from you while it runs:
 
 ```

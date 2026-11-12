@@ -72,11 +72,11 @@ Do not print the spec — output only its path, then recommend one workflow — 
   order matters, or a bug whose cause is unknown and needs diagnosis (reproduction,
   log reading, vendor internals). Build, gate and review; the driver adds a plan
   when the brief is large (`--tier large` forces one).
-- `/wf:epic <path> --slots N` — two or more independently shippable deliverables
+- `/wf:batch <path> --kind epic` — two or more independently shippable deliverables
   that each need a plan of their own. Deliverables that are each a paragraph are one
   simple or task run, not an epic. Never recommend an epic you expect to decompose
-  into one subtask. Independent tickets that need no decomposition go to
-  `/wf:queue` instead.
+  into one subtask. Several specs at once go to one `/wf:batch` (or `/wf:batch add`
+  while one runs), which decides task or epic per spec itself.
 
 Name the runner-up too, one clause on why you did not pick it. Sizing is a guess
 from the spec text; a simple run whose build agent reports gaps is escalated to a

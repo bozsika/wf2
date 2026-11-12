@@ -2,9 +2,9 @@
 """wf2 driver: scripts own bookkeeping and verification, models own judgement.
 
   wf2.py run <spec> [--tier simple|task|large] [--no-review] [--no-commit] [--no-ticket]
-  wf2.py resume <run-dir>      continue a capped or stopped run, a queue or an epic
-  wf2.py queue <tickets...> --slots N    independent tickets in parallel slots
-  wf2.py epic <spec> --slots N           a decomposed spec, wave by wave
+  wf2.py resume <run-dir>      continue a capped or stopped run, or a batch
+  wf2.py batch <specs...> [--slots N]    specs ordered into waves, tasks and epics, on a slot pool
+  wf2.py batch add <specs...> [--first]  join specs to the running (or latest) batch
   wf2.py slot add <path>       seed a worktree as a slot
   wf2.py test [--class C]...   an agent's inner loop: build under build.lock, run the tree's
                                changed test classes and the named ones
@@ -70,25 +70,20 @@ DEFAULTS = {
         "merge": {"model": "opus", "effort": "medium"},
         "spec": {"model": "sonnet", "effort": "medium"},
         "drive": {"model": "sonnet", "effort": "medium"},
+        "order": {"model": "opus", "effort": "medium"},
     },
     # Rounds per agent; 0 records only. Hard ceiling is twice the cap, or `uncapped_ceiling`.
-    "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0, "decompose": 40, "merge": 0},
+    "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0, "decompose": 40, "merge": 0, "order": 40},
     "uncapped_ceiling": 500,
     "max_fix_attempts": 2,
     "brief": {"command": None, "max_bytes": 50000},
-    # `final`: commands only an epic's final gate runs, after its tests; they make it run even when
-    # no spec names a gate-extra class. `merge_all_paths`: a merged-tree gate fires every by_path rule,
-    # whatever the merge changed; off, it fires only the rules its changed paths match.
-    "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None, "final": [],
-             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": [],
-             "merge_all_paths": True},
+    "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
+             "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": []},
     # `build` may take {args}, the same `--class` list `run` gets, to build only what they need.
     "test": {"build": None, "run": None, "host_build": None},
     # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,
     # which runs `gate.drive`. `drive_docs`: the docs that agent reads before authoring its spec.
-    # `merge`: "wave" merges once every running subtask has ended; "each" merges a subtask as soon as
-    # it is built, while its siblings keep running, and starts what that made ready.
-    "epic": {"drive": False, "drive_docs": [], "merge": "wave"},
+    "epic": {"drive": False, "drive_docs": []},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that
@@ -101,10 +96,10 @@ DEFAULTS = {
     # track them; `seed.files`: path -> template with {database} {port} {name} {path}.
     "slots": {"integration": None, "default": 2, "defs": [],
               "seed": {"copy": [], "files": {}, "build": None, "database": "{name}", "port_base": None, "port_skip": []}},
-    "queue": {"spec_path": ".claude/wf/specs/{id}.md", "sweep": True},
+    "queue": {"spec_path": ".claude/wf/specs/{id}.md"},
     # Lines from both sides are kept for these paths at a merge; no agent needed.
     "merge": {"union": [LESSONS]},
-    # [from_hour, to_hour] local time a sweep or an epic final gate does not start in.
+    # [from_hour, to_hour] local time a sweep does not start in.
     "locks": {"sweep_quiet_hours": None},
 }
 
@@ -634,27 +629,24 @@ def commit_subject(prefix, subject, limit=72):
 
 
 # ---------------------------------------------------------------- gate
-def gate_plan(cfg, changed, classes=(), run_dir=None, force_by_path=False, drive=False, scoped=False, final=False):
+def gate_plan(cfg, changed, classes=(), run_dir=None, drive=False, scoped=False):
     """The gate's commands in order: checks, build, path-triggered ones (the host boots slowly right
-    after a sharded run, so before the tests), drive, tests, and for an epic's final gate gate.final.
-    `scoped` swaps in gate.tests_after_fix when the config has one. A final gate with no class to
-    name has no tests step: the last wave gate ran them on this tree."""
+    after a sharded run, so before the tests), drive, tests. `scoped` swaps in gate.tests_after_fix
+    when the config has one."""
     g = cfg["gate"]
     steps = [("check", c) for c in g["always"]]
     if g["build"]:
         steps.append(("build", g["build"]))
     for rule in g["by_path"]:
-        if force_by_path or any(path_matches(p, rule["globs"]) for p in changed):
+        if any(path_matches(p, rule["globs"]) for p in changed):
             steps += [("boot", c) for c in rule["commands"]]
     if drive and g["drive"]:
         steps.append(("drive", g["drive"].format(run=run_dir or ".")))
     tests = (g.get("tests_after_fix") if scoped else None) or g["tests"]
-    if tests and (changed or classes or not final):
+    if tests:
         batches = changed_batches(changed)
         batches[-1] = (batches[-1] + " " + " ".join("--class %s" % shlex.quote(c) for c in classes)).strip()
         steps += [("tests", tests.format(args=args)) for args in batches]
-    if final:
-        steps += [("final", c) for c in g["final"]]
     return steps
 
 
@@ -670,9 +662,8 @@ def changed_batches(changed):
     return batches
 
 
-def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_by_path=False, drive=False, scoped=False, final=False):
-    """Fail-fast under gate.lock (`final`: sweep.lock as well, it may run long), the build under
-    build.lock too, teardown on every path."""
+def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", drive=False, scoped=False):
+    """Fail-fast under gate.lock, the build under build.lock too, teardown on every path."""
     log = os.path.join(run_dir, log_name)
     open(log, "w", encoding="utf-8").close()
     t0 = time.monotonic()
@@ -681,10 +672,10 @@ def run_gate(cfg, changed, classes=(), run_dir=".", log_name="gate.log", force_b
     if drive and not os.path.exists(os.path.join(run_dir, "drive-spec.json")):
         return {"pass": False, "failed": "drive", "results": [], "log": log, "queue_wait_s": 0, "wall_s": 0,
                 "reason": "the spec marks a browser-only symptom and the run left no drive-spec.json"}
-    with (sweep_lock(cfg) if final else lock("gate")) as waited:
+    with lock("gate") as waited:
         wait += waited
         try:
-            for kind, cmd in gate_plan(cfg, changed, classes, run_dir, force_by_path, drive, scoped, final):
+            for kind, cmd in gate_plan(cfg, changed, classes, run_dir, drive, scoped):
                 if kind == "build":
                     with lock("build") as w:
                         wait += w
@@ -1496,9 +1487,9 @@ def cmd_gate(cfg, a):
     if a.changed_from:
         with open(a.changed_from, encoding="utf-8") as f:
             changed += f.read().splitlines()
-    if not changed and not a.final:
+    if not changed:
         changed = wf_tree.paths_of(wf_tree.status_text().splitlines())
-    out = run_gate(cfg, changed, a.cls, ".claude/wf", log_name="gate.log", force_by_path=a.all_paths, final=a.final)
+    out = run_gate(cfg, changed, a.cls, ".claude/wf", log_name="gate.log")
     print(json.dumps({k: out.get(k) for k in ("pass", "failed", "reason", "log", "queue_wait_s", "wall_s")}, indent=2))
     return 0 if out["pass"] else 1
 
@@ -1604,7 +1595,6 @@ def selftest():
         {"globs": ["Hosts/**", "**/DatabaseUpdate/**"], "commands": ["boot"]}]}})
     assert [c for _, c in gate_plan(gcfg, ["README.md"])] == ["chk", "bld", "tst --changed README.md"]
     assert [c for _, c in gate_plan(gcfg, ["Core/DatabaseUpdate/a.cs"], ["K"])] == ["chk", "bld", "boot", "tst --changed Core/DatabaseUpdate/a.cs --class K"]
-    assert "boot" in [c for _, c in gate_plan(gcfg, ["README.md"], force_by_path=True)]
     assert gate_plan(gcfg, ["a"], scoped=True)[-1][1] == "tst --changed a", "no tests_after_fix: same command"
     scfg = merged(gcfg, {"gate": {"tests_after_fix": "fast {args}"}})
     assert gate_plan(scfg, ["a"], scoped=True)[-1][1] == "fast --changed a"
@@ -1942,7 +1932,7 @@ def main(argv=None):
     p.add_argument("--hold", help="named lock to hold for the whole run")
     p = sub.add_parser("resume")
     p.add_argument("run_dir")
-    p.add_argument("--retry", action="store_true", help="a queue or epic: also retry its stopped and parked items")
+    p.add_argument("--retry", action="store_true", help="a batch: also retry its stopped, parked, skipped and failed items")
     p.add_argument("--hold", help="named lock to hold for the whole run")
     p = sub.add_parser("test")
     p.add_argument("--class", dest="cls", action="append", default=[])
@@ -1950,9 +1940,7 @@ def main(argv=None):
     p = sub.add_parser("gate")
     p.add_argument("--changed", nargs="*", default=[])
     p.add_argument("--class", dest="cls", action="append", default=[])
-    p.add_argument("--all-paths", action="store_true", help="fire every by_path rule (merged-tree gate)")
     p.add_argument("--changed-from", help="file with more changed paths, one per line")
-    p.add_argument("--final", action="store_true", help="run under sweep.lock")
     p.add_argument("--hold", help="named lock to hold for the whole gate")
     sub.add_parser("sweep")
     sub.add_parser("writeback")
@@ -1967,7 +1955,7 @@ def main(argv=None):
     cfg = load_config()
     handler = {"run": cmd_run, "resume": cmd_resume, "test": cmd_test, "build-host": cmd_build_host, "gate": cmd_gate,
                "sweep": cmd_sweep, "writeback": cmd_writeback, "ticket": cmd_ticket,
-               "queue": wf2_batch.cmd_queue, "epic": wf2_batch.cmd_epic, "slot": wf2_batch.cmd_slot}[a.cmd]
+               "batch": wf2_batch.cmd_batch, "slot": wf2_batch.cmd_slot}[a.cmd]
     if getattr(a, "hold", None):
         with lock(a.hold):
             return handler(cfg, a)
