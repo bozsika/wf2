@@ -89,9 +89,14 @@ DEFAULTS = {
     "test": {"build": None, "run": None, "host_build": None, "notice": None},
     # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,
     # which runs `gate.drive`. `drive_docs`: the docs that agent reads before authoring its spec.
-    # `spec_check`: an epic of at least `min_epic_bytes` whose subtask specs total more than `max_ratio`
-    # times its own size has its decompose asked once to trim them.
-    "epic": {"drive": False, "drive_docs": [], "spec_check": {"min_epic_bytes": 30000, "max_ratio": 2.0}},
+    # `spec_check`: an epic of at least `min_epic_bytes` whose subtask specs each carry, on average, more
+    # than `max_shared` of the epic on top of their own slice has its decompose asked to trim them.
+    # `sizing`: `areas` maps the kinds of work a project tells apart to what each covers; a subtask in
+    # more than `max_areas` of them, or with more than `max_seams` `extend` seams, has its decompose
+    # asked to split it. With no areas the seam count alone sizes a subtask. A decompose gets one such
+    # follow-up, the split before the trim.
+    "epic": {"drive": False, "drive_docs": [], "spec_check": {"min_epic_bytes": 30000, "max_shared": 0.2},
+             "sizing": {"areas": {}, "max_areas": 2, "max_seams": 10}},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that

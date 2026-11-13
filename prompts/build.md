@@ -19,6 +19,9 @@ after range.
 - **Unexplained error** (build failure, exception, a test red for no visible reason): grep the
   KB for its distinctive string before debugging (`grep -rl "<phrase>" docs/ai`); failure-mode
   docs are keyed on exactly these symptoms.
+- **Seams.** When the brief carries `## Seams`, start there: its `extend` lines are where this
+  task changes the code, its `reuse` lines what to copy or call. Grep the named member and read
+  around it; search only for what the seams leave out.
 - **Locate** with `node tools/workflow/wf.mjs where "<term>"`, then grep; read by range.
 - **Inner loop.** Only `{test}` for the tests you wrote or touched; add `--class <Name>` for any
   other class that covers your change. It builds under the shared lock, then runs them. Raw

@@ -1,6 +1,7 @@
-The subtask specs you wrote total {sub_kb} KB against an epic spec of {epic_kb} KB: ×{ratio}, over
-the ×{max_ratio} this project allows. A subtask carries its spec through every call of its build,
-so these copies cost more than anything else you decided.
+The {subtasks} subtask specs you wrote total {sub_kb} KB against an epic spec of {epic_kb} KB. On
+top of its own slice of the epic, an average subtask spec carries {share}% of it again; this
+project allows {max_share}%. A subtask carries its spec through every call of its build, so these
+copies cost more than anything else you decided.
 
 These epic sections sit nearly whole in more than half of the subtask specs:
 

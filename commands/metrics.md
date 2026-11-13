@@ -29,7 +29,12 @@ description: Report metrics over all workflow runs
    (api_calls, output, cache read/write) with the worst call-count offenders named;
    sessions per role (`sessions.per_role`: advisor calls per session and the share of
    sessions with an advisor call after the first edit, both over the `counted` sessions),
-   builds (`sessions.build`: median calls, first edit's call and context) and the
+   builds (`sessions.build`: median calls, first edit's call and context, peak context,
+   and what reading added: `median_read_ctx`, and in it `median_ref_read_ctx`, the part
+   spent on searches and on code the session never edits; both are estimates from the
+   transcript), epic subtasks (`subtasks`: files and lines their commits changed, seams
+   and build peak, overall and per number of areas the decompose declared, with
+   `peak_high_share`, the share of builds over 250k) and the
    first-review pass rate (`sessions.first_review`). `sessions_backfilled` says how many
    older sessions got these figures from their transcripts.
 4. Add the reading, one line each, only where the signal is nonzero:
@@ -37,6 +42,11 @@ description: Report metrics over all workflow runs
    spec quality is wrong; retry-heavy spend → work is being redone, not done;
    large KB pulls → retrieval matches too broadly; call-count outliers → that
    phase needs batching or a scripted harness, not a bigger context.
+   Subtasks with more declared areas that do not change more files or peak higher → the
+   decompose's areas do not track size; redraw `epic.sizing.areas`. `peak_high_share`
+   still high with every subtask inside the limits → lower `max_areas` or `max_seams`.
+   `median_ref_read_ctx` not falling after seams carry `reuse` lines → builds are not
+   using the handover.
    Two readings hold only for a `--since` report over runs made with the current
    `agents.*.advisor` settings, never over the whole history: build
    `advisor_after_edit_share` over 0.2 → set `agents.build.advisor` to `false`;

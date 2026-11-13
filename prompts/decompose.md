@@ -19,11 +19,13 @@ of the subtasks it depends on, nothing else, so its spec must stand alone.
 3. `deps` lists the subtasks a subtask builds on. They give the run order (deps first, then `n`)
    and decide which subtasks' delivery notes a subtask is shown. Where a subtask consumes another's
    output, name the shared files and interfaces.
-4. End each spec with `## Seams`: up to 15 lines, each a repo path and the type or member the
-   subtask extends or reuses (test helpers too), only from what you opened. Where, never how.
-5. Prefer few, coarse subtasks. A boundary is a new design decision, never a new batch of entities:
-   once one subtask establishes a mechanism, applying it to the remaining families is one subtask.
-   Every subtask must be verifiable on its own. Fold a thin subtask into a neighbour.
+4. End each spec with `## Seams`, only from what you opened: per line a repo path and a type or
+   member, no line numbers, never how. `- extend` lines for what the subtask changes, then up to
+   5 `- reuse` lines for a pattern to copy or a test helper to call, so its build need not search.
+5. {sizing} Split a subtask that is over. Under the limits prefer few, coarse subtasks: a boundary
+   is a new design decision, never a new batch of entities; once one subtask establishes a
+   mechanism, applying it to the remaining families is one subtask. Every subtask must be
+   verifiable on its own. Fold a thin subtask into a neighbour.
 6. A criterion that needs state nobody has built yet gets a fixture subtask, dep-ordered before it.
 7. `tier`: `simple` when there is nothing to design (it widens a shape the code or an earlier
    subtask already has, or adds captions, a navigation group, a model setting); `task` when it

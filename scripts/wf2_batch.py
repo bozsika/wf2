@@ -59,6 +59,8 @@ SHARED_LINE_CHARS = 40
 TRIM_SECTIONS = 5
 TRIM_NOTE_CHARS = 200
 SPEC_CHECK = "decompose-check.json"
+SEAMS_RE = re.compile(r"^## Seams[^\n]*\n(.*?)(?=^## |\Z)", re.M | re.S)
+REUSE_RE = re.compile(r"^\s*[-*]\s*`?reuse\b", re.I)
 
 
 class GitError(Exception):
@@ -273,6 +275,9 @@ def graph_errors(graph, run_dir):
             errors.append("subtask %d has no spec at %s" % (s["n"], s.get("spec")))
         if s.get("tier", "task") not in ("simple", "task", "large"):
             errors.append("subtask %d has tier %s" % (s["n"], s.get("tier")))
+        areas = s.get("areas", [])
+        if not isinstance(areas, list) or not all(isinstance(a, str) for a in areas):
+            errors.append("subtask %d has areas %s" % (s["n"], areas))
     if errors:
         return errors
     done, left = set(), {s["n"]: set(s.get("deps", [])) for s in subs}
@@ -330,10 +335,15 @@ def spec_sections(text):
     return found
 
 
+def seam_lines(text):
+    """The bullets of a spec's `## Seams` section."""
+    m = SEAMS_RE.search(text)
+    return [ln for ln in (m.group(1) if m else "").splitlines() if BULLET_RE.match(ln)]
+
+
 def seam_paths(text):
     """The repo path of each `## Seams` line that names one."""
-    m = re.search(r"^## Seams[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
-    hits = (re.search(r"[\w.\-]+(?:[/\\][\w.\-]+)+", ln) for ln in (m.group(1) if m else "").splitlines())
+    hits = (re.search(r"[\w.\-]+(?:[/\\][\w.\-]+)+", ln) for ln in seam_lines(text))
     return [h.group(0).rstrip(".") for h in hits if h]
 
 
@@ -342,7 +352,10 @@ def spec_report(graph, run_dir, root="."):
     bytes over the epic's. `shared`: the epic sections, criteria aside, that sit nearly whole (80%
     of their long lines) in more than half of the subtask specs, largest first. `lost`: epic
     criteria no subtask spec carries verbatim, wrapping aside. `seams_missing`: per subtask, the
-    `## Seams` paths the checkout at `root` does not have."""
+    `## Seams` paths the checkout at `root` does not have. `shared_share`: what an average subtask
+    spec carries of the epic on top of an even slice of it, which unlike the ratio does not grow
+    with the number of subtasks. `sizes`: per subtask its spec bytes, the areas its graph entry
+    declares and its seams, the `reuse` lines apart from the ones it extends."""
     def read(rel):
         with open(os.path.join(run_dir, rel), encoding="utf-8", errors="replace") as f:
             return f.read()
@@ -361,27 +374,82 @@ def spec_report(graph, run_dir, root="."):
     flat = [squeeze(t) for t in subs.values()]
     missing = {str(n): gone for n, gone in ((n, [q for q in seam_paths(t) if not os.path.exists(os.path.join(root, q))])
                                             for n, t in subs.items()) if gone}
-    return {"epic_bytes": epic_bytes, "subtask_bytes": sub_bytes, "ratio": round(sub_bytes / max(epic_bytes, 1), 2),
+    ratio = sub_bytes / max(epic_bytes, 1)
+    sizes = {}
+    for s in graph["subtasks"]:
+        seams = seam_lines(subs[s["n"]])
+        reuse = sum(1 for ln in seams if REUSE_RE.match(ln))
+        sizes[str(s["n"])] = {"bytes": len(subs[s["n"]].encode("utf-8")), "areas": sorted(set(s.get("areas", []))),
+                              "seams": len(seams) - reuse, "reuse": reuse}
+    return {"epic_bytes": epic_bytes, "subtask_bytes": sub_bytes, "ratio": round(ratio, 2),
+            "shared_share": round((ratio - 1) / (len(subs) - 1), 2) if len(subs) > 1 else 0.0, "sizes": sizes,
             "shared": sorted(shared, key=lambda x: -x["bytes"]),
             "lost": [c for c in dict.fromkeys(criteria_bullets(epic)) if not any(c in f for f in flat)],
             "seams_missing": missing}
 
 
-def trim_prompt(report, run_dir, max_ratio):
-    """The one follow-up a decompose session gets when its specs came out too large."""
+def oversized(report, sizing):
+    """The subtasks over the project's size limits, each with why, in subtask order."""
+    big = []
+    for n, size in sorted(report["sizes"].items(), key=lambda kv: int(kv[0])):
+        why = []
+        if sizing["areas"] and len(size["areas"]) > sizing["max_areas"]:
+            why.append("%d areas (%s), over %d" % (len(size["areas"]), ", ".join(size["areas"]), sizing["max_areas"]))
+        if size["seams"] > sizing["max_seams"]:
+            why.append("%d `extend` seams, over %d" % (size["seams"], sizing["max_seams"]))
+        if why:
+            big.append({"n": int(n), "why": "; ".join(why)})
+    return big
+
+
+def sizing_text(sizing):
+    """The size limits of a subtask as the decompose prompts state them."""
+    seams = "at most %d `extend` seams" % sizing["max_seams"]
+    if not sizing["areas"]:
+        return "A subtask has %s." % seams
+    areas = "; ".join("`%s` (%s)" % (k, v) for k, v in sizing["areas"].items())
+    return ("A subtask works in at most %d of these areas and has %s: %s. What a change in one area drags along "
+            "elsewhere (a caption, a registration) is not a second area. Name its areas in its `graph.json` entry: "
+            "`\"areas\": [...]`." % (sizing["max_areas"], seams, areas))
+
+
+def spec_notes(report):
+    """What the first specs got wrong beside their size, for the follow-up prompt."""
     notes = []
     if report["lost"]:
         notes += ["These epic criteria are in no subtask spec word for word. Where you reworded or split one on purpose, "
                   "leave it; give any you dropped to the subtask that owns it:", ""]
         notes += [BULLET_RE.sub("- ", c, 1)[:TRIM_NOTE_CHARS] for c in report["lost"]] + [""]
     if report["seams_missing"]:
-        notes += ["These `## Seams` paths do not exist in the checkout; correct or drop them:", ""]
+        notes += ["These `## Seams` paths do not exist in the checkout; correct or drop each one that no earlier "
+                  "subtask creates:", ""]
         notes += ["- subtask %s: %s" % (n, ", ".join(paths)) for n, paths in sorted(report["seams_missing"].items())] + [""]
-    shared = "\n".join("- `%s`: epic lines %s, %d KB" % (x["heading"], x["lines"], round(x["bytes"] / 1000))
-                       for x in report["shared"][:TRIM_SECTIONS]) or "- (no single section; the extracts are too wide throughout)"
-    return core.prompt_text("decompose-trim.md", run_dir=run_dir, ratio=report["ratio"], max_ratio=max_ratio, shared=shared,
-                            sub_kb=round(report["subtask_bytes"] / 1000), epic_kb=round(report["epic_bytes"] / 1000),
-                            notes="\n".join(notes + [""]) if notes else "")
+    return "\n".join(notes + [""]) if notes else ""
+
+
+def shared_list(report):
+    return "\n".join("- `%s`: epic lines %s, %d KB" % (x["heading"], x["lines"], round(x["bytes"] / 1000))
+                     for x in report["shared"][:TRIM_SECTIONS])
+
+
+def trim_prompt(report, run_dir, max_shared):
+    """The follow-up a decompose session gets when its specs came out too large."""
+    return core.prompt_text("decompose-trim.md", run_dir=run_dir, share=round(report["shared_share"] * 100),
+                            max_share=round(max_shared * 100), sub_kb=round(report["subtask_bytes"] / 1000),
+                            shared=shared_list(report) or "- (no single section; the extracts are too wide throughout)",
+                            epic_kb=round(report["epic_bytes"] / 1000), subtasks=len(report["sizes"]),
+                            notes=spec_notes(report))
+
+
+def split_prompt(report, run_dir, big, sizing, fat):
+    """The follow-up a decompose session gets when subtasks came out too wide. `fat`: the specs are
+    over the shared share as well, so the one follow-up carries the trim too."""
+    notes = spec_notes(report)
+    if fat and report["shared"]:
+        notes = "\n".join(["While you rewrite, cut these epic sections, which sit nearly whole in more than half of the "
+                           "specs, to each subtask's own items:", "", shared_list(report), "", ""]) + notes
+    return core.prompt_text("decompose-split.md", run_dir=run_dir, notes=notes, sizing=sizing_text(sizing),
+                            big="\n".join("- subtask %d: %s" % (b["n"], b["why"]) for b in big))
 
 
 def plan_errors(plan, specs, known):
@@ -631,6 +699,17 @@ class Batch:
         record = (dep.get("record") or "").replace("\\", "/").rstrip("/") + "/"
         files = [p for p in r.stdout.splitlines() if p.strip() and not (len(record) > 1 and p.startswith(record))]
         return files[:NOTE_FILES] + (["and %d more" % (len(files) - NOTE_FILES)] if len(files) > NOTE_FILES else [])
+
+    def commit_size(self, slot, sub):
+        """(files, lines) a built subtask's commit changed, its own record left out; (None, None)
+        when it has no commit to read."""
+        r = git(slot["path"], "show", "--numstat", "--format=", sub["commit"], check=False) if sub.get("commit") else None
+        if r is None or r.returncode != 0:
+            return None, None
+        record = (sub.get("record") or "").replace("\\", "/").rstrip("/") + "/"
+        rows = [ln.split("\t") for ln in r.stdout.splitlines() if ln.count("\t") >= 2]
+        rows = [x for x in rows if not (len(record) > 1 and x[2].startswith(record))]
+        return len(rows), sum(int(v) for x in rows for v in x[:2] if v.isdigit())
 
     def write_notes(self, slot, sub):
         """Slot rules and what the prerequisites actually shipped, for the run's brief."""
@@ -955,7 +1034,8 @@ class Batch:
         rd = item["run_dir"]
         graph_path = os.path.join(rd, "graph.json")
         core.mf("phase-start", "--run-dir", rd, "--phase", "decompose", "--agent", "decompose")
-        prompt = core.prompt_text("decompose.md", spec=rd + "/spec.md", run_dir=rd)
+        prompt = core.prompt_text("decompose.md", spec=rd + "/spec.md", run_dir=rd,
+                                  sizing=sizing_text(self.cfg["epic"]["sizing"]))
         res = core.run_agent(self.cfg, rd, "decompose", prompt, cap=self.cfg["caps"]["decompose"], phase="decompose")
         errors = ["%s" % (res["result"] or res.get("subtype") or res["stderr"])[:300]]
         graph, report = None, None
@@ -970,9 +1050,12 @@ class Batch:
         if errors:
             self.end_item(item, "failed", "decompose: %s" % "; ".join(errors))
             return False
+        sizes = report["sizes"] if report else {}
         if report:
             m = wf_manifest.load(rd)
-            [p for p in m["phases"] if p["phase"] == "decompose"][-1]["spec_ratio"] = report["ratio"]
+            [p for p in m["phases"] if p["phase"] == "decompose"][-1].update(
+                spec_ratio=report["ratio"], spec_shared=report["shared_share"], subtasks=len(sizes),
+                oversized=len(report["oversized"]))
             wf_manifest.save(rd, m)
         ordered = sorted(graph["subtasks"], key=lambda x: x["n"])
         with self.mu:
@@ -982,66 +1065,81 @@ class Batch:
                 self.subs.append({"n": local[s["n"]], "item": item["k"], "epic": True, "local": s["n"],
                                   "title": s.get("title") or "subtask %d" % s["n"], "spec": fwd(os.path.join(rd, s["spec"])),
                                   "id": "%s-s%d" % (item["id"], s["n"]), "run_dir": ".claude/wf/runs/%s-s%d" % (item["id"], s["n"]),
-                                  "deps": [local[d] for d in s.get("deps", [])], "tier": s.get("tier", "task"), "status": "pending"})
+                                  "deps": [local[d] for d in s.get("deps", [])], "tier": s.get("tier", "task"), "status": "pending",
+                                  "areas": sorted(set(s.get("areas", []))), "seams": sizes.get(str(s["n"]), {}).get("seams")})
             item["stage"] = "units"
             self.save()
         self.say("%s decomposed into %d subtasks" % (item["id"], len(ordered)))
         return True
 
     def check_specs(self, item, graph, res):
-        """Measure the subtask specs against the epic and, when they are over the project's ratio, ask
-        the decompose session once to trim them. Returns the graph and the report that stand. The trim
+        """Measure the subtask specs and, when a subtask is over the project's size limits or the
+        specs carry too much of the epic, ask the decompose session to put it right: a split when
+        any subtask is too wide, with the trim folded in, else a trim. One follow-up at most, since
+        each replays the whole session. Returns the graph and the report that stand. The follow-up
         is kept only when it finished, left a graph that runs and lost no criterion the first specs
-        carried; anything else puts the first specs back, since a half-done trim or a lost criterion
-        costs more than a fat spec. Never fails the epic: large specs cost tokens, not correctness."""
+        carried; anything else puts the first specs back, since a half-done rewrite or a lost
+        criterion costs more than a wide subtask. Never fails the epic: size costs tokens, not
+        correctness."""
         rd = item["run_dir"]
-        limits = self.cfg["epic"]["spec_check"]
+        limits, sizing = self.cfg["epic"]["spec_check"], self.cfg["epic"]["sizing"]
         report = spec_report(graph, rd)
 
-        def over(r):
-            return r["epic_bytes"] >= limits["min_epic_bytes"] and r["ratio"] > limits["max_ratio"]
+        def fat(r):
+            return r["epic_bytes"] >= limits["min_epic_bytes"] and r["shared_share"] > limits["max_shared"]
 
         def keep(r):
             with open(os.path.join(rd, SPEC_CHECK), "w", encoding="utf-8") as f:
                 json.dump(r, f, indent=1, ensure_ascii=False)
             return r
-        keep(report)
-        if not over(report) or not res.get("session_id") or not os.path.isdir(os.path.join(rd, "subtasks")):
-            return graph, report
+        big = oversized(report, sizing)
+        keep(dict(report, oversized=big))
+        if not (big or fat(report)) or not res.get("session_id") or not os.path.isdir(os.path.join(rd, "subtasks")):
+            return graph, dict(report, oversized=big)
         aside = os.path.join(rd, "decompose-first")
         shutil.rmtree(aside, ignore_errors=True)
         shutil.copytree(os.path.join(rd, "subtasks"), os.path.join(aside, "subtasks"))
         shutil.copy(os.path.join(rd, "graph.json"), aside)
-        self.say("%s: the subtask specs are x%s the epic, over x%s; asking the decompose to trim them"
-                 % (item["id"], report["ratio"], limits["max_ratio"]))
+        what = "split" if big else "trim"
+        if big:
+            prompt = split_prompt(report, rd, big, sizing, fat(report))
+            self.say("%s: %d of %d subtasks are over the size limits; asking the decompose to split them"
+                     % (item["id"], len(big), len(report["sizes"])))
+        else:
+            prompt = trim_prompt(report, rd, limits["max_shared"])
+            self.say("%s: a subtask spec carries %d%% of the epic beside its own slice, over %d%%; asking the "
+                     "decompose to trim them" % (item["id"], report["shared_share"] * 100, limits["max_shared"] * 100))
         why = None
         try:
-            again = core.run_agent(self.cfg, rd, "decompose", trim_prompt(report, rd, limits["max_ratio"]),
-                                   cap=self.cfg["caps"]["decompose"], resume=res["session_id"], phase="decompose")
-            trimmed, errors = load_graph(rd)
+            again = core.run_agent(self.cfg, rd, "decompose", prompt, cap=self.cfg["caps"]["decompose"],
+                                   resume=res["session_id"], phase="decompose")
+            redone, errors = load_graph(rd)
             if again["capped"] or not (again["result"] or "").startswith("DECOMPOSED"):
-                why = "the trim did not finish"
+                why = "the %s did not finish" % what
             elif errors:
-                why = "the trim left a graph that cannot run: %s" % "; ".join(errors)
+                why = "the %s left a graph that cannot run: %s" % (what, "; ".join(errors))
             else:
-                after = spec_report(trimmed, rd)
+                after = spec_report(redone, rd)
                 gone = set(after["lost"]) - set(report["lost"])
                 if gone:
-                    why = "the trim lost %d criteria" % len(gone)
+                    why = "the %s lost %d criteria" % (what, len(gone))
         except (OSError, ValueError, KeyError) as e:
-            why = "the trim could not be read: %s" % e
+            why = "the %s could not be read: %s" % (what, e)
         if why:
             shutil.rmtree(os.path.join(rd, "subtasks"), ignore_errors=True)
             shutil.move(os.path.join(aside, "subtasks"), os.path.join(rd, "subtasks"))
             shutil.copy(os.path.join(aside, "graph.json"), rd)
-            report = dict(report, trim="restored: %s" % why)
+            report = dict(report, oversized=big, **{what: "restored: %s" % why})
         else:
-            graph, report = trimmed, dict(after, trim="kept", first_ratio=report["ratio"])
+            graph = redone
+            report = dict(after, oversized=oversized(after, sizing), first_ratio=report["ratio"],
+                          first_subtasks=len(report["sizes"]), **{what: "kept"})
         shutil.rmtree(aside, ignore_errors=True)
         keep(report)
-        if over(report):
-            self.say("%s: the subtask specs stay at x%s the epic (%s); see %s/%s"
-                     % (item["id"], report["ratio"], report["trim"], rd, SPEC_CHECK))
+        if report["oversized"] or fat(report):
+            self.say("%s: after the %s (%s) %d subtasks are over the size limits and a spec carries %d%% of the "
+                     "epic beside its own slice; see %s/%s" % (item["id"], what, report[what], len(report["oversized"]),
+                                                               report["shared_share"] * 100, rd, SPEC_CHECK))
         return graph, report
 
     def drives_at_end(self, item):
@@ -1076,8 +1174,9 @@ class Batch:
             self.epic_gaps(item, slot)
             m = wf_manifest.load(item["run_dir"])
             local = {s["n"]: s["local"] for s in self.units_of(item)}
-            m["subtasks"] = [dict({k: s.get(k) for k in ("id", "title", "tier", "status", "slot", "commit", "stop")},
-                                  n=s["local"], deps=[local[d] for d in s["deps"]]) for s in self.units_of(item)]
+            m["subtasks"] = [dict({k: s.get(k) for k in ("id", "title", "tier", "status", "slot", "commit", "stop", "areas", "seams")},
+                                  n=s["local"], deps=[local[d] for d in s["deps"]],
+                                  **dict(zip(("files", "lines"), self.commit_size(slot, s)))) for s in self.units_of(item)]
             m["status"] = "done"
             wf_manifest.save(item["run_dir"], m)
             if not self.cfg["archive_dir"]:

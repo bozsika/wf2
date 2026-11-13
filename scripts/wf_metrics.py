@@ -88,7 +88,7 @@ def backfill_sessions(manifests, projects_root):
     for m in manifests:
         for p in m.get("phases", []):
             for s in p.get("sessions") or []:
-                if s.get("advisor_calls") is not None or not s.get("session_id"):
+                if all(s.get(k) is not None for k in ("advisor_calls", "read_ctx")) or not s.get("session_id"):
                     continue
                 if paths is None:
                     paths = {os.path.basename(f)[:-len(".jsonl")]: f
@@ -142,10 +142,45 @@ def session_stats(manifests):
         "per_role": per_role,
         "build": {"sessions": len(builds), "median_api_calls": median("api_calls"),
                   "median_first_edit_call": median("first_edit_call"),
-                  "median_first_edit_ctx": median("first_edit_ctx")},
+                  "median_first_edit_ctx": median("first_edit_ctx"),
+                  "median_peak_ctx": median("peak_ctx"), "median_read_ctx": median("read_ctx"),
+                  "median_ref_read_ctx": median("ref_read_ctx")},
         "first_review": {"runs": len(firsts), "passed": passed,
                          "pass_rate": round(passed / len(firsts), 3) if firsts else None},
     }
+
+
+PEAK_HIGH = 250000
+
+
+def subtask_stats(manifests):
+    """How the subtasks of the recorded epics came out against what their decompose declared:
+    per number of declared areas, how many subtasks, the files their commits changed and the
+    largest context of their builds. `counted` is the subtasks whose commit size was recorded;
+    `peak_high_share` the share of those with a known peak that went over PEAK_HIGH."""
+    peak = {}
+    for m in manifests:
+        ctx = [s["peak_ctx"] for p in m.get("phases", []) if p["phase"] == "build"
+               for s in p.get("sessions") or [] if s.get("peak_ctx")]
+        if ctx:
+            peak[m.get("id")] = max(ctx)
+    subs = [dict(s, peak=peak.get(s.get("id"))) for m in manifests for s in m.get("subtasks") or []
+            if isinstance(s, dict) and s.get("files") is not None]
+
+    def med(rows, key):
+        vals = [r[key] for r in rows if r.get(key) is not None]
+        return statistics.median(vals) if vals else None
+
+    def row(rows):
+        return {"subtasks": len(rows), "median_files": med(rows, "files"), "median_lines": med(rows, "lines"),
+                "median_seams": med(rows, "seams"), "median_peak_ctx": med(rows, "peak")}
+    by_areas = {}
+    for s in subs:
+        by_areas.setdefault(str(len(s.get("areas") or [])), []).append(s)
+    peaks = [s["peak"] for s in subs if s["peak"] is not None]
+    return dict(row(subs), counted=len(subs),
+                peak_high_share=round(sum(1 for v in peaks if v > PEAK_HIGH) / len(peaks), 3) if peaks else None,
+                by_declared_areas={k: row(v) for k, v in sorted(by_areas.items())})
 
 
 def report(manifests, token_budget=100000):
@@ -259,6 +294,7 @@ def report(manifests, token_budget=100000):
             "mid_run_plugin_change": sorted(set(drifted)),
         },
         "sessions": session_stats(manifests),
+        "subtasks": subtask_stats(manifests),
         "budget_violations": violations,
         "wall_clock": {
             "avg_run_s": round(sum(wall_run) / len(wall_run)) if wall_run else None,
@@ -521,7 +557,28 @@ def selftest():
         assert st["per_role"]["review"]["sessions"] == 1, st["per_role"]
         assert st["per_role"]["review"]["advisor_calls_per_session"] == 2.0, st["per_role"]
         assert st["build"] == {"sessions": 3, "median_api_calls": 80, "median_first_edit_call": 35.0,
-                               "median_first_edit_ctx": 160000.0}, st["build"]
+                               "median_first_edit_ctx": 160000.0, "median_peak_ctx": None,
+                               "median_read_ctx": None, "median_ref_read_ctx": None}, st["build"]
+
+        # Subtasks of an archived epic: the commit size and the declared areas come from the
+        # epic's record, the peak from the subtask's own build. One without a commit size is
+        # left out.
+        def sub_run(rid, peak):
+            return {"id": rid, "phases": [{"phase": "build", "attempt": 1, "sessions": [
+                {"role": "build", "session_id": rid, "peak_ctx": peak}, {"role": "build", "session_id": rid, "peak_ctx": peak - 1}]}]}
+        ss = subtask_stats([
+            {"id": "E", "phases": [], "subtasks": [
+                {"id": "E-s1", "areas": ["data"], "seams": 3, "files": 5, "lines": 100},
+                {"id": "E-s2", "areas": ["data", "screen"], "seams": 8, "files": 20, "lines": 900},
+                {"id": "E-s3", "areas": ["logic"], "seams": 4, "files": 7, "lines": 300},
+                {"id": "E-s4", "areas": [], "seams": None, "files": None, "lines": None}]},
+            sub_run("E-s1", 150000), sub_run("E-s2", 300000), sub_run("E-s3", 170000), sub_run("E-s4", 400000)])
+        assert ss["counted"] == 3 and ss["median_files"] == 7 and ss["median_peak_ctx"] == 170000, ss
+        assert ss["peak_high_share"] == 0.333, ss
+        assert ss["by_declared_areas"] == {
+            "1": {"subtasks": 2, "median_files": 6.0, "median_lines": 200.0, "median_seams": 3.5, "median_peak_ctx": 160000.0},
+            "2": {"subtasks": 1, "median_files": 20, "median_lines": 900, "median_seams": 8, "median_peak_ctx": 300000}}, ss
+        assert r["subtasks"]["counted"] == 0 and r["subtasks"]["peak_high_share"] is None, r["subtasks"]
         assert st["first_review"] == {"runs": 3, "passed": 2, "pass_rate": 0.667}, st["first_review"]
         assert r["sessions"]["first_review"] == {"runs": 0, "passed": 0, "pass_rate": None}, r["sessions"]
 

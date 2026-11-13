@@ -56,10 +56,22 @@ overwrite.
     five calling the advisor after its first edit, set `agents.build.advisor` to `false`. An advisor call
     in a role that has it off means the switch stopped working: check it against a live
     worker before trusting the setting again.
-  - `epic.spec_check` — `{min_epic_bytes, max_ratio}`: an epic at least that large whose
-    subtask specs total more than `max_ratio` times its own size has its decompose asked
-    once to trim them. `<run>/decompose-check.json` holds what was measured; set
-    `max_ratio` from what trimmed decomposes actually produce.
+  - `epic.sizing` — `{areas, max_areas, max_seams}`: how wide one subtask of an epic may
+    be. `areas` maps each kind of work the project tells apart to what it covers, e.g.
+    `{"data": "entities and their mapping", "logic": "rules and services", "screen": "views
+    and actions"}`. The decompose is told to keep a subtask within `max_areas` of them and
+    `max_seams` `extend` lines in its `## Seams`, and names each subtask's areas in
+    `graph.json`. A decompose that returns a wider subtask is asked once to split it; a
+    split that does not finish, leaves a graph that cannot run or loses a criterion is
+    undone. With no `areas` (the default) the seam count alone sizes a subtask. The areas
+    are the decompose's own statement, so check them: `/wf:metrics` reports, per number of
+    declared areas, the files the subtasks changed and the largest context of their builds.
+  - `epic.spec_check` — `{min_epic_bytes, max_shared}`: an epic at least that large whose
+    subtask specs carry, on average, more than `max_shared` of the epic on top of an even
+    slice of it has its decompose asked to trim them. `<run>/decompose-check.json` holds
+    what was measured (`shared_share`, and per subtask its bytes, areas and seams); set
+    `max_shared` from what trimmed decomposes actually produce. A decompose gets one
+    follow-up: when it needs a split, the trim rides in the same request.
   - `ticket` — tracker commands the driver runs at close.
 
 - `.claude/kb/README.md` — copy verbatim:

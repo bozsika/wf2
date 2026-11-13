@@ -61,7 +61,12 @@ SHELL_TOOLS = ("Bash", "PowerShell")
 # far more often a log than an edit, and one false match dates the first edit at call 3.
 SHELL_EDIT = re.compile(r"\bsed\s(?:[^|;&]*\s)?-[a-zA-Z]*i\b|<<-?\s*['\"]?\w|\b(?:Set|Add)-Content\b"
                         r"|\bOut-File\b|\bgit\s+apply\b")
-SESSION_KEYS = ("first_edit_call", "first_edit_ctx", "advisor_calls", "advisor_after_edit")
+SESSION_KEYS = ("first_edit_call", "first_edit_ctx", "advisor_calls", "advisor_after_edit", "read_ctx", "ref_read_ctx")
+READ_TOOLS = ("Read", "Grep", "Glob")
+# The driver's own test command: a shell call that is neither a read nor an edit.
+SHELL_TEST = re.compile(r"wf2\.py[\"']?\s+test\b")
+PATH_RE = re.compile(r"[\w.\-]*(?:[/\\][\w.\-]+)+\.\w{1,8}\b")
+DOC_RE = re.compile(r"\.md$|wf/+runs/")
 
 
 def request_ctx(u):
@@ -88,13 +93,55 @@ def is_edit(block):
     return block.get("name") in SHELL_TOOLS and isinstance(cmd, str) and bool(SHELL_EDIT.search(cmd))
 
 
+def block_paths(block):
+    """The file paths a tool_use block names, forward-slashed."""
+    inp = block.get("input") or {}
+    text = " ".join(str(inp.get(k) or "") for k in ("file_path", "path", "command"))
+    found = [m.group(0).replace("\\", "/") for m in PATH_RE.finditer(text)]
+    whole = str(inp.get("file_path") or "").replace("\\", "/")
+    return set(found + ([whole] if whole else []))
+
+
+def same_file(a, b):
+    """Whether two spellings name one file: equal, or one the tail of the other at a path boundary."""
+    a, b = a.lstrip("./"), b.lstrip("./")
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
+def read_split(order, ctx, blocks):
+    """(read_ctx, ref_read_ctx): the context that calls which only read added, and the part of it
+    spent on neither the run's documents (a `.md`, the run dir) nor a file the session edits:
+    code read for reference, and searches. Each call's growth, to the next call's context, is
+    shared evenly among the files it names. Approximate: a shell command is a read unless it
+    edits or runs the tests, and its paths are whatever in it looks like one."""
+    edited = set()
+    for key in order:
+        for b in blocks.get(key, []):
+            if is_edit(b):
+                edited |= block_paths(b)
+    total = ref = 0.0
+    for i, key in enumerate(order[:-1]):
+        bs = blocks.get(key, [])
+        if not bs or not all(b.get("name") in READ_TOOLS or (
+                b.get("name") in SHELL_TOOLS and not is_edit(b)
+                and not SHELL_TEST.search(str((b.get("input") or {}).get("command") or ""))) for b in bs):
+            continue
+        grow = max(0, ctx[i + 1] - ctx[i])
+        paths = set().union(*(block_paths(b) for b in bs))
+        mine = [p for p in paths if not DOC_RE.search(p) and not any(same_file(p, e) for e in edited)]
+        total += grow
+        ref += grow * len(mine) / len(paths) if paths else grow
+    return round(total), round(ref)
+
+
 def session_usage(path):
     """Usage of one session transcript, however it was launched. `first_edit_call` and
     `first_edit_ctx` are the 1-based index and the context size of the first API call that
     edits a file, None when none did. `advisor_calls` counts the advisor uses, each id once;
-    `advisor_after_edit` those made in a later call than the first edit."""
+    `advisor_after_edit` those made in a later call than the first edit. `read_ctx` and
+    `ref_read_ctx` are read_split's."""
     rec = {"api_calls": 0, "output": 0, "cache_write": 0, "cache_read": 0, "peak_ctx": 0}
-    reqs, edit_key, advisor = {}, None, {}
+    reqs, edit_key, advisor, blocks = {}, None, {}, {}
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f):
             try:
@@ -114,14 +161,17 @@ def session_usage(path):
                     continue
                 if b.get("type") == "server_tool_use" and b.get("name") == "advisor":
                     advisor.setdefault(b.get("id") or (key, len(advisor)), key)
-                elif b.get("type") == "tool_use" and edit_key is None and is_edit(b):
-                    edit_key = key
+                elif b.get("type") == "tool_use":
+                    blocks.setdefault(key, []).append(b)
+                    if edit_key is None and is_edit(b):
+                        edit_key = key
     fold_usage(rec, reqs)
     call = {key: i for i, key in enumerate(reqs, 1)}
     rec["first_edit_call"] = call.get(edit_key)
     rec["first_edit_ctx"] = request_ctx(reqs[edit_key]) if edit_key in reqs else None
     rec["advisor_calls"] = len(advisor)
     rec["advisor_after_edit"] = sum(1 for key in advisor.values() if edit_key in call and call[key] > call[edit_key])
+    rec["read_ctx"], rec["ref_read_ctx"] = read_split(list(reqs), [request_ctx(u) for u in reqs.values()], blocks)
     return rec
 
 
@@ -336,7 +386,18 @@ def selftest():
         assert u["advisor_calls"] == 3 and u["advisor_after_edit"] == 2, u
         # no edit: no advisor call is after it, and the two edit keys are None, not 0
         u = session_usage(write_session([row("r1", 1000, advice(1)), row("r2", 1000, tool("Read", file_path="a"))]))
-        assert [u[k] for k in SESSION_KEYS] == [None, None, 1, 0], u
+        assert [u[k] for k in SESSION_KEYS] == [None, None, 1, 0, 0, 0], u
+
+        # What reading added: the file the session edits later and the run's documents are not
+        # reference reading, a search and another source file are; a test run is not a read.
+        u = session_usage(write_session([
+            row("r1", 1000, tool("Read", file_path="C:" + chr(92) + "repo" + chr(92) + "src" + chr(92) + "a.cs")),
+            row("r2", 1600, tool("Bash", command="cat src/b.cs docs/k.md")),
+            row("r3", 2000, tool("Grep", pattern="x")),
+            row("r4", 2300, tool("Bash", command="python scripts/wf2.py test --class A")),
+            row("r5", 2500, tool("Edit", file_path="src/a.cs")),
+            row("r6", 2600, tool("Read", file_path=".claude/wf/runs/r1/spec.md"))]))
+        assert (u["read_ctx"], u["ref_read_ctx"]) == (1300, 500), u
         assert is_edit(tool("PowerShell", command="Set-Content a.cs 'x'"))
         assert is_edit(tool("Bash", command="sed -E -i.bak s/a/b/ f"))
         assert not is_edit(tool("Bash", command="dotnet build 2>&1 | tail -5"))

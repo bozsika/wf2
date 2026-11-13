@@ -1181,7 +1181,7 @@ def test_fan_epic(td):
     metrics = subprocess.run([sys.executable, os.path.join(SCRIPTS, "wf_metrics.py"), "--runs-dir", "archive", "--no-transcripts"],
                              cwd=repo.root, capture_output=True, text=True)
     assert metrics.returncode == 0, metrics.stderr
-    assert len(repo.prompt("HER-9.decompose")) <= 3072, len(repo.prompt("HER-9.decompose"))
+    assert len(repo.prompt("HER-9.decompose")) <= 3328, len(repo.prompt("HER-9.decompose"))
 
 
 def test_linear_epic(td):
@@ -1270,7 +1270,9 @@ def test_epic_drive(td):
 
 EPIC_NOTES = ["Note %d: one long line of the epic-wide technical notes, the same for every part." % i for i in range(1, 11)]
 EPIC_CRITERIA = ["- criterion %d of the epic, which subtask %d owns and must carry word for word" % (n, n) for n in (1, 2)]
-TRIM_CFG = {"epic": {"spec_check": {"min_epic_bytes": 300, "max_ratio": 1.5}}}
+TRIM_CFG = {"epic": {"spec_check": {"min_epic_bytes": 300, "max_shared": 0.5}}}
+SIZING = {"areas": {"data": "entities", "logic": "rules", "screen": "views"}, "max_areas": 2, "max_seams": 2}
+SPLIT_CFG = {"epic": {"sizing": SIZING}}
 
 
 def trim_specs(n, notes, criteria=EPIC_CRITERIA):
@@ -1314,7 +1316,7 @@ def test_spec_report(td):
                               "## Seams\n- `src/here.cs`: `Here`\n- `src/gone.cs`: `Gone.Member`\n- the helper, by name only\n"
                               % ("\n".join(notes), "\n".join(own)),
         "subtasks/2/spec.md": "# Two\n### Technical notes\n%s\n## Success criteria\n- criterion two is carried by two subtasks\n"
-                              "## Seams\n- src/here.cs: Here\n" % "\n".join(notes[:5]),
+                              "## Seams\n- src/here.cs: Here\n- reuse `src/here.cs`: `Helper`\n" % "\n".join(notes[:5]),
         "subtasks/3/spec.md": "# Three\n## Success criteria\n- a criterion of its own\n",
         "src/here.cs": "x"}
     for rel, body in files.items():
@@ -1322,20 +1324,37 @@ def test_spec_report(td):
         with open(os.path.join(rd, rel), "w", encoding="utf-8", newline="\n") as f:
             f.write(body)
     graph = {"subtasks": [{"n": n, "spec": "subtasks/%d/spec.md" % n, "deps": []} for n in (1, 2, 3)]}
+    graph["subtasks"][0]["areas"] = ["screen", "data", "logic", "data"]
+    graph["subtasks"][1]["areas"] = ["logic"]
     r = batch.spec_report(graph, rd, root=rd)
     sizes = [os.path.getsize(os.path.join(rd, "subtasks/%d/spec.md" % n)) for n in (1, 2, 3)]
     assert r["subtask_bytes"] == sum(sizes) and r["epic_bytes"] == os.path.getsize(os.path.join(rd, "spec.md")), r
     assert r["ratio"] == round(sum(sizes) / r["epic_bytes"], 2), r
+    assert r["shared_share"] == round((sum(sizes) / r["epic_bytes"] - 1) / 2, 2), r
+    assert r["sizes"] == {"1": {"bytes": sizes[0], "areas": ["data", "logic", "screen"], "seams": 3, "reuse": 0},
+                          "2": {"bytes": sizes[1], "areas": ["logic"], "seams": 1, "reuse": 1},
+                          "3": {"bytes": sizes[2], "areas": [], "seams": 0, "reuse": 0}}, r["sizes"]
+    assert batch.oversized(r, SIZING) == [{"n": 1, "why": "3 areas (data, logic, screen), over 2; 3 `extend` seams, over 2"}]
+    assert batch.oversized(r, dict(SIZING, areas={})) == [{"n": 1, "why": "3 `extend` seams, over 2"}], "no areas: seams alone"
+    assert batch.oversized(r, core.DEFAULTS["epic"]["sizing"]) == []
+    assert batch.sizing_text(core.DEFAULTS["epic"]["sizing"]) == "A subtask has at most 10 `extend` seams."
+    assert "at most 2 of these areas" in batch.sizing_text(SIZING) and "`data` (entities); `logic`" in batch.sizing_text(SIZING)
+    assert batch.graph_errors(dict(graph, subtasks=[dict(graph["subtasks"][0], areas="data")]), rd) == ["subtask 1 has areas data"]
+    ask = batch.split_prompt(r, rd, batch.oversized(r, SIZING), SIZING, fat=True)
+    assert "- subtask 1: 3 areas" in ask and "While you rewrite" in ask and "`## Technical notes`: epic lines 6-12" in ask, ask
+    assert "at most 2 of these areas" in ask and "criterion three went missing" in ask and "{" not in ask, ask
+    assert "While you rewrite" not in batch.split_prompt(r, rd, batch.oversized(r, SIZING), SIZING, fat=False)
     assert [(x["heading"], x["lines"]) for x in r["shared"]] == [("## Technical notes", "6-12")], r["shared"]
     assert r["lost"] == ["- criterion three went missing"], r["lost"]
     assert r["seams_missing"] == {"1": ["src/gone.cs"]}, r["seams_missing"]
     with open(os.path.join(rd, "graph.json"), "w", encoding="utf-8") as f:
         json.dump(graph, f)
     assert batch.load_graph(rd) == (graph, []) and batch.load_graph(os.path.join(rd, "src"))[0] is None
-    ask = batch.trim_prompt(r, rd, 2.0)
+    ask = batch.trim_prompt(r, rd, 0.2)
+    assert "The 3 subtask specs" in ask and "this\nproject allows 20%" in ask, ask
     assert "- `## Technical notes`: epic lines 6-12" in ask and "\n- criterion three went missing\n" in ask, ask
     assert "- subtask 1: src/gone.cs" in ask and "{" not in ask, ask
-    assert "do not exist" not in batch.trim_prompt(dict(r, seams_missing={}, lost=[]), rd, 2.0)
+    assert "do not exist" not in batch.trim_prompt(dict(r, seams_missing={}, lost=[]), rd, 0.2)
 
 
 def test_decompose_trim(td):
@@ -1349,9 +1368,11 @@ def test_decompose_trim(td):
     assert repo.git("show", "main:archive/HER-9/subtasks/2/spec.md") == thin["{run}/subtasks/2/spec.md"].strip()
     check = spec_check(repo)
     assert check["trim"] == "kept" and check["first_ratio"] > 1.5 > check["ratio"] and not check["lost"], check
+    assert check["shared_share"] < 0.5 and check["oversized"] == [] and "split" not in check, check
     rec = [p for p in wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))["phases"] if p["phase"] == "decompose"]
     assert len(rec) == 1 and rec[0]["spec_ratio"] == check["ratio"] and len(rec[0]["sessions"]) == 2, rec
-    assert "asking the decompose to trim" in r.stdout and "specs stay at" not in r.stdout, r.stdout
+    assert rec[0]["spec_shared"] == check["shared_share"] and rec[0]["subtasks"] == 2 and rec[0]["oversized"] == 0, rec
+    assert "asking the decompose to trim" in r.stdout and "after the trim" not in r.stdout, r.stdout
     notes = repo.prompt("HER-9-s1.retrieve")
     assert "## Epic spec" in notes and "/HER-9/spec.md` is the epic this subtask was cut from" in notes, notes
     assert not repo.has("archive/HER-9/decompose-first/graph.json"), "the copy set aside is gone"
@@ -1362,7 +1383,7 @@ def test_decompose_trim(td):
     assert repo.git("show", "main:archive/HER-9/subtasks/2/spec.md") == fat, "a trim that cost a criterion is undone"
     check = spec_check(repo)
     assert check["trim"] == "restored: the trim lost 1 criteria" and check["ratio"] > 1.5, check
-    assert "specs stay at" in r.stdout, r.stdout
+    assert "after the trim (restored" in r.stdout, r.stdout
 
     repo, r = trim_repo(td, "trimcapped", {"write": thin, "subtype": "error_max_turns"})
     assert repo.git("show", "main:archive/HER-9/subtasks/2/spec.md") == fat, "a trim that was cut short is undone"
@@ -1372,6 +1393,89 @@ def test_decompose_trim(td):
     assert len(repo.prompt("HER-9.decompose").split("=====")) == 2, "a small epic's decompose is not asked again"
     check = spec_check(repo)
     assert "trim" not in check and check["ratio"] > 1.5, check
+
+
+def split_graph(areas, n=2):
+    """A chain of `n` subtasks; subtask i works in `areas[i - 1]`."""
+    subs = [{"n": i, "title": "Part %d" % i, "spec": "subtasks/%d/spec.md" % i, "deps": [i - 1] if i > 1 else [],
+             "tier": "simple", "areas": areas[i - 1]} for i in range(1, n + 1)]
+    return json.dumps({"subtasks": subs})
+
+
+def split_specs(criteria):
+    """One subtask spec per entry of `criteria`, each a list of that subtask's criteria."""
+    return {"{run}/subtasks/%d/spec.md" % i: "# Part %d\n## Issue\ni\n## Success criteria\n%s\n## Seams\n- extend `f.txt`: `F`\n"
+            % (i, "\n".join(c)) for i, c in enumerate(criteria, 1)}
+
+
+def split_repo(td, name, second, built=2, cfg=SPLIT_CFG, notes=()):
+    """An epic whose decompose first puts three areas into subtask 1 of 2; `second` is what its
+    session does when the driver asks it to split, `built` how many subtasks then run."""
+    first = dict(split_specs([EPIC_CRITERIA[:1], EPIC_CRITERIA[1:]]),
+                 **{"{run}/graph.json": split_graph([["data", "logic", "screen"], ["screen"]])})
+    if notes:
+        first.update(trim_specs(2, list(notes)))
+    script = {"HER-9": {"decompose": [{"write": first, "result": "DECOMPOSED"}, second]}}
+    for i in range(1, built + 1):
+        script["HER-9-s%d" % i] = {"build": [build({"f%d.txt" % i: "%d\n" % i}, "Add part %d" % i)]}
+    repo = Repo(td, name, script, slots=1, cfg=cfg)
+    write_epic_spec(repo, body="## Issue\ni\n\n## Technical notes\n%s\n\n## Success criteria\n%s\n"
+                    % ("\n".join(EPIC_NOTES), "\n".join(EPIC_CRITERIA)))
+    r = repo.driver("batch", "--kind", "epic", "epic.md", "--slots", "1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    return repo, r
+
+
+def test_decompose_split(td):
+    """A subtask over the size limits: the decompose session is asked once to split it and the
+    subtasks of its second graph are what runs. A split that leaves a graph that cannot run, one
+    that drops a criterion, and one that is capped put the first subtasks back. An epic both too
+    wide and too fat gets the one follow-up, the split, with the trim in it."""
+    three = dict(split_specs([EPIC_CRITERIA[:1], ["- a criterion the split added"], EPIC_CRITERIA[1:]]),
+                 **{"{run}/graph.json": split_graph([["data", "logic"], ["screen"], ["screen"]], 3)})
+    repo, r = split_repo(td, "split", {"write": three, "result": "DECOMPOSED"}, built=3)
+    asked = repo.prompt("HER-9.decompose").split("=====")
+    assert "at most 2 of these areas" in asked[0] and "`data` (entities)" in asked[0] and "{sizing}" not in asked[0], asked[0]
+    assert len(asked) == 3 and "- subtask 1: 3 areas (data, logic, screen), over 2" in asked[1], asked[1:]
+    assert "While you rewrite" not in asked[1], asked[1]
+    check = spec_check(repo)
+    assert check["split"] == "kept" and check["first_subtasks"] == 2 and check["oversized"] == [] and "trim" not in check, check
+    assert sorted(check["sizes"]) == ["1", "2", "3"] and check["sizes"]["1"]["areas"] == ["data", "logic"], check["sizes"]
+    rec = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
+    dec = [p for p in rec["phases"] if p["phase"] == "decompose"]
+    assert len(dec) == 1 and dec[0]["subtasks"] == 3 and dec[0]["oversized"] == 0 and len(dec[0]["sessions"]) == 2, dec
+    subs = {s["n"]: s for s in rec["subtasks"]}
+    assert [subs[n]["areas"] for n in (1, 2, 3)] == [["data", "logic"], ["screen"], ["screen"]], subs
+    assert [(subs[n]["seams"], subs[n]["files"], subs[n]["lines"]) for n in (1, 2, 3)] == [(1, 1, 1)] * 3, subs
+    assert "asking the decompose to split" in r.stdout and "after the split" not in r.stdout, r.stdout
+    assert repo.git("show", "main:f3.txt") == "3", "the third subtask of the split ran"
+
+    cyclic = dict(three, **{"{run}/graph.json": json.dumps({"subtasks": [
+        {"n": 1, "spec": "subtasks/1/spec.md", "deps": [2]}, {"n": 2, "spec": "subtasks/2/spec.md", "deps": [1]}]})})
+    repo, r = split_repo(td, "splitbad", {"write": cyclic, "result": "DECOMPOSED"})
+    check = spec_check(repo)
+    assert check["split"].startswith("restored: the split left a graph that cannot run"), check
+    assert [x["n"] for x in check["oversized"]] == [1] and sorted(check["sizes"]) == ["1", "2"], check
+    assert not repo.has("archive/HER-9/subtasks/3/spec.md"), "the specs of the refused split are gone"
+    assert "after the split (restored" in r.stdout, r.stdout
+
+    lost = dict(split_specs([EPIC_CRITERIA[:1], ["- reworded"], ["- beyond recognition"]]), **{"{run}/graph.json": three["{run}/graph.json"]})
+    repo, r = split_repo(td, "splitlost", {"write": lost, "result": "DECOMPOSED"})
+    assert spec_check(repo)["split"] == "restored: the split lost 1 criteria", spec_check(repo)
+
+    repo, r = split_repo(td, "splitcapped", {"write": three, "subtype": "error_max_turns"})
+    assert spec_check(repo)["split"] == "restored: the split did not finish", spec_check(repo)
+    assert len(wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))["subtasks"]) == 2
+
+    both = {"epic": {"sizing": SIZING, "spec_check": TRIM_CFG["epic"]["spec_check"]}}
+    wide = dict(trim_specs(3, EPIC_NOTES[:1], [EPIC_CRITERIA[0], "- a criterion the split added", EPIC_CRITERIA[1]]),
+                **{"{run}/graph.json": three["{run}/graph.json"]})
+    repo, r = split_repo(td, "splitfat", {"write": wide, "result": "DECOMPOSED"}, built=3, cfg=both, notes=EPIC_NOTES)
+    asked = repo.prompt("HER-9.decompose").split("=====")
+    assert len(asked) == 3 and "- subtask 1: 3 areas" in asked[1] and "While you rewrite" in asked[1], asked[1:]
+    assert "`## Technical notes`: epic lines" in asked[1], asked[1]
+    check = spec_check(repo)
+    assert check["split"] == "kept" and "trim" not in check and check["shared_share"] < 0.5, check
 
 
 def test_plan_errors(td):
@@ -1895,7 +1999,7 @@ def test_dirty_exempt(td):
 
 
 def main():
-    for name in ("decompose.md", "decompose-trim.md", "merge.md", "spec-ticket.md", "order.md"):
+    for name in ("decompose.md", "decompose-trim.md", "decompose-split.md", "merge.md", "spec-ticket.md", "order.md"):
         assert os.path.getsize(os.path.join(PROMPTS, name)) <= 3072, name
     assert batch.graph_errors({"subtasks": [{"n": 1, "deps": [1], "spec": "x"}]}, ".") == ["subtask 1 has no spec at x"]
     if os.name == "nt":
@@ -1912,7 +2016,7 @@ def main():
              test_agent_edits_outside, test_agent_moves_head, test_partial_park, test_wave_build_red, test_resume_mid_build,
              test_resume_mid_merge, test_merge_refused, test_dirty_checkout_at_close, test_dirty_slot_leaves_pool, test_stopped_run,
              test_stopped_keeps_slot, test_half_epic_stays, test_retry_rewaves, test_behind_slot_waits, test_fan_epic, test_linear_epic,
-             test_epic_conflict, test_epic_drive, test_decompose_trim, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
+             test_epic_conflict, test_epic_drive, test_decompose_trim, test_decompose_split, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
              test_resume_epic, test_epic_dirty_resume, test_unmerged_tip_refused, test_parked_kept, test_agent_commit_not_merged,
              test_ticket_once, test_ticket_failed, test_ticket_shell, test_archive_locked, test_dirty_exempt]
     only = os.environ.get("WF2_SELFTEST_ONLY")
