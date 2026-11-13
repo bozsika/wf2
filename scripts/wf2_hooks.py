@@ -2,11 +2,13 @@
 """Claude Code hooks for wf2 workers; inert unless env WF2_RUN is set.
 
 `pre` (PreToolUse): the range-read and raw-build denials, the denial of git commands that move
-what the driver owns, the role's edit fence, and the soft cap on rounds. `post` (PostToolUse on Edit/Write): one line per KB doc owning the edited
+what the driver owns, the role's edit fence, and the soft cap on rounds. `post` (PostToolUse on Edit/Write
+and on shell commands): one line per KB doc owning an edited
 path, which is how a build agent learns of an implementation-time failure mode before its next
 edit there; about 280 bytes per doc. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
 WF2_ROLE, WF2_SOFT_CAP (0 = record only), WF2_EDIT_ONLY / WF2_EDIT_DENY (regex / json file
 of forbidden paths), WF2_KB_PATHS (json from the driver)."""
+import contextlib
 import json
 import os
 import re
@@ -57,6 +59,10 @@ WHOLE_FILE = [
     re.compile(r"\bsed\s+-n\s+['\"]?1,\$p['\"]?\s+(?P<f>[^\s|;&>]+)"),
     re.compile(r"\b(?:Get-Content|gc)\s+(?:-Path\s+)?(?P<f>[^\s|;&>]+)(?![^|;&]*-(?:TotalCount|Tail|First|Head))"),
 ]
+# A shell command that may have written a file. Wide on purpose: a false match costs one
+# `git status`, a miss costs the KB hit of an edit.
+SHELL_WRITE = re.compile(r"<<|>|\bsed\s[^|;&]*-[a-zA-Z]*i|\b(?:tee|cp|mv|rm|patch)\b|\.write\(|\bwf\.mjs\s+add-"
+                         r"|\bgit\s+(?:apply|checkout|restore)\b|\b(?:Set|Add)-Content\b|\bOut-File\b")
 
 
 def line_count(path, stop=LONG_FILE_LINES + 1):
@@ -79,14 +85,15 @@ def is_long(path, cwd):
 
 
 def must_range(path, cwd, env):
-    """A long file must be read by range, except the two docs the driver hands an agent to read
-    whole: the run's brief and plan. The spec, a sibling in the run dir, stays ranged."""
+    """A long file must be read by range, except the run's own brief, plan and spec. The brief
+    asks for the spec by section, but an agent that needs most of it reads it all either way, and
+    a range limit only turns that one read into several rounds."""
     path = path.strip("'\"")
     if path.lower().endswith(EVIDENCE_EXT):
         return False
     full = os.path.abspath(path if os.path.isabs(path) else os.path.join(cwd or ".", path))
     run = env.get("WF2_RUN")
-    if run and os.path.basename(full) in ("brief.md", "plan.md") and \
+    if run and os.path.basename(full) in ("brief.md", "plan.md", "spec.md") and \
             os.path.normcase(os.path.dirname(full)) == os.path.normcase(os.path.abspath(run)):
         return False
     return is_long(path, cwd)
@@ -300,13 +307,56 @@ def capture_count(hook, env):
     return n
 
 
+def shell_edits(hook, env):
+    """Paths a shell command just changed: the run's changed files whose size or mtime moved since
+    this session last looked. A fix or review session starts on the build's dirty tree, so its
+    first look only records what is there."""
+    import subprocess
+    import wf_tree
+    here = os.getcwd()
+    try:
+        # The session may sit in a subdirectory by now; the changed set is read from the root.
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=hook.get("cwd") or ".",
+                             capture_output=True, text=True).stdout.strip()
+        os.chdir(top or hook.get("cwd") or ".")
+        changed = wf_tree.compute_changed(env["WF2_RUN"])["changed"]
+        now = {}
+        for p in changed:
+            with contextlib.suppress(OSError):
+                st = os.stat(p)
+                now[p] = [st.st_mtime_ns, st.st_size]
+    except (SystemExit, OSError, ValueError):
+        return []
+    finally:
+        os.chdir(here)
+    state = os.path.join(env["WF2_RUN"], "kb-tree-%s.json" % (hook.get("session_id") or "s"))
+    first, seen = not os.path.exists(state), {}
+    if not first:
+        with open(state, encoding="utf-8") as f:
+            seen = json.load(f)
+    with open(state, "w", encoding="utf-8") as f:
+        json.dump(dict(seen, **now), f)
+    if first and env.get("WF2_ROLE") != "build":
+        return []
+    return [norm(p) for p in now if seen.get(p) != now[p]]
+
+
 def post(hook, env):
-    """`KB hit: <path> — <description>` as extra context, once per doc, MAX_KB_HITS per session."""
+    """`KB hit: <path> — <description>` as extra context, once per doc, MAX_KB_HITS per session.
+    An Edit or Write names its file; a shell command that may write is matched by what it left
+    changed in the tree, since agents edit through scripts as often as through Edit."""
     table = env.get("WF2_KB_PATHS")
     ti = hook.get("tool_input") or {}
-    if not table or not ti.get("file_path") or not os.path.exists(table):
+    if not table or not os.path.exists(table):
         return None
-    edited = norm(os.path.relpath(ti["file_path"], hook.get("cwd") or "."))
+    if hook.get("tool_name") in ("Bash", "PowerShell"):
+        edited = shell_edits(hook, env) if SHELL_WRITE.search(ti.get("command") or "") else []
+    elif ti.get("file_path"):
+        edited = [norm(os.path.relpath(ti["file_path"], hook.get("cwd") or "."))]
+    else:
+        edited = []
+    if not edited:
+        return None
     state = os.path.join(env["WF2_RUN"], "kb-hits-%s.json" % (hook.get("session_id") or "s"))
     shown = []
     if os.path.exists(state):
@@ -318,7 +368,7 @@ def post(hook, env):
     for doc in docs:
         if len(shown) >= MAX_KB_HITS:
             break
-        if doc["path"] not in shown and any(glob_to_re(g).search(edited) for g in doc["globs"]):
+        if doc["path"] not in shown and any(glob_to_re(g).search(p) for g in doc["globs"] for p in edited):
             shown.append(doc["path"])
             lines.append("KB hit: %s — %s" % (doc["path"], doc["description"]))
     if not lines:
@@ -396,7 +446,7 @@ def selftest():
         assert not denial(call("Read", file_path=os.path.join(td, "brief.md")), env)
         assert not denial(call("Read", file_path="plan.md"), env)
         assert not denial(call("Bash", command="cat brief.md"), env)
-        assert denial(call("Read", file_path=os.path.join(td, "spec.md")), env), "the spec stays ranged"
+        assert not denial(call("Read", file_path=os.path.join(td, "spec.md")), env), "the run's spec reads whole"
         os.makedirs(os.path.join(td, "other"))
         with open(os.path.join(td, "other", "brief.md"), "w", encoding="utf-8") as f:
             f.write("x\n" * 400)
@@ -465,6 +515,41 @@ def selftest():
         assert out["hookSpecificOutput"]["additionalContext"] == "KB hit: d/a.md — doc a"
         assert post(edit, kb) is None, "once per doc"
         assert post(edit, env) is None, "no table, no hit"
+
+    # A shell edit is found by what it left changed in the tree, never the run dir's own files.
+    import subprocess
+    with tempfile.TemporaryDirectory() as repo:
+        git = lambda *a: subprocess.run(("git",) + a, cwd=repo, capture_output=True, check=True)
+        git("init", "-q")
+        os.makedirs(os.path.join(repo, "src"))
+        os.makedirs(os.path.join(repo, "tests"))
+        run = os.path.join(repo, "run")
+        os.makedirs(run)
+        with open(os.path.join(run, "pre-run-tree.txt"), "w", encoding="utf-8"):
+            pass
+        table = os.path.join(run, "kb.json")
+        with open(table, "w", encoding="utf-8") as f:
+            json.dump([{"path": "d/a.md", "description": "doc a", "globs": ["tests/**"]},
+                       {"path": "d/b.md", "description": "doc b", "globs": ["src/**"]},
+                       {"path": "d/r.md", "description": "doc r", "globs": ["run/**"]}], f)
+        shell = lambda sid, cmd="python - <<'EOF'": {"tool_name": "Bash", "tool_input": {"command": cmd},
+                                                      "cwd": repo, "session_id": sid}
+        touch = lambda rel, body="x\n": open(os.path.join(repo, rel), "a", encoding="utf-8").write(body)
+        build = {"WF2_RUN": run, "WF2_ROLE": "build", "WF2_KB_PATHS": table}
+        touch("src/a.cs")
+        assert post(shell("b1", "grep -rn x src"), build) is None, "a read looks at nothing"
+        out = post(shell("b1"), build)
+        assert out["hookSpecificOutput"]["additionalContext"] == "KB hit: d/b.md — doc b", out
+        assert post(shell("b1"), build) is None, "an unchanged tree says nothing"
+        touch("tests/a.cs")
+        assert "d/a.md" in post(shell("b1", "sed -i s/x/y/ tests/a.cs"), build)["hookSpecificOutput"]["additionalContext"]
+        fix = dict(build, WF2_ROLE="fix")
+        assert post(shell("f1"), fix) is None, "a fix session's first look only records the build's dirt"
+        touch("src/a.cs", "more\n")
+        assert "d/b.md" in post(shell("f1"), fix)["hookSpecificOutput"]["additionalContext"], "a re-edit counts"
+        assert post(shell("n1"), dict(build, WF2_RUN=os.path.join(repo, "gone"))) is None, "no baseline, no hit"
+        deep = dict(shell("b2"), cwd=os.path.join(repo, "src"))
+        assert "d/b.md" in post(deep, build)["hookSpecificOutput"]["additionalContext"], "from a subdirectory too"
     print("wf2_hooks selftest OK")
 
 

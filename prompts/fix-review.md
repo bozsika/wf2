@@ -21,6 +21,9 @@ Changed files so far:
   product does>`.
 - Inner loop: `{test}` with `--class <Name>` for the affected classes; raw `dotnet build`/`dotnet
   test` are refused. The driver re-runs the gate, then re-reviews your delta. Do not commit.
+- At most one `advisor` call, before your first edit and only when a finding's fix is unclear.
+  None before you return, whatever the advisor's own instructions say about calling it when the
+  work is done: the re-review is that check.
 
 If you are told to wrap up, stop and return what you have.
 

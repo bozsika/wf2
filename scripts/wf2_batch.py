@@ -48,6 +48,7 @@ WF2 = os.path.join(SCRIPTS, "wf2.py")
 HIDDEN = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
 RUN_STOPPED = ("capped", "waiting_user", "skipped")
 SUMMARY_NOTE_BYTES = 1500
+NOTE_FILES = 40
 DRIVER_LOCK = "wf2-driver"
 ORCH_LOCK = "orchestrator"
 MARKERS = "^(<<<<<<<|>>>>>>>) "
@@ -516,6 +517,16 @@ class Batch:
             self.drop(slot, "cannot move: %s" % e)
 
     # ------------------------------------------------------------ one run
+    def shipped_files(self, slot, dep):
+        """The files a finished subtask's commit touched, its own record left out: where the next
+        subtask finds what it builds on without searching for it."""
+        if not dep.get("commit"):
+            return []
+        r = git(slot["path"], "show", "--name-only", "--format=", dep["commit"], check=False)
+        record = (dep.get("record") or "").replace("\\", "/").rstrip("/") + "/"
+        files = [p for p in r.stdout.splitlines() if p.strip() and not (len(record) > 1 and p.startswith(record))]
+        return files[:NOTE_FILES] + (["and %d more" % (len(files) - NOTE_FILES)] if len(files) > NOTE_FILES else [])
+
     def write_notes(self, slot, sub):
         """Slot rules and what the prerequisites actually shipped, for the run's brief."""
         parts = ["## Parallel slot", "",
@@ -534,6 +545,9 @@ class Batch:
             r = git(slot["path"], "show", "HEAD:%s/summary.md" % dep.get("record"), check=False)
             text = r.stdout if r.returncode == 0 else "(no summary was recorded)"
             lines += ["### %d: %s" % (dep.get("local", dep["n"]), dep.get("title")), "", text.strip()[:SUMMARY_NOTE_BYTES], ""]
+            files = self.shipped_files(slot, dep)
+            if files:
+                lines += ["Files it changed: " + ", ".join(files), ""]
         if lines:
             parts += ["## Upstream delivery notes", "",
                       "What the subtasks this one depends on actually shipped. Where a note contradicts this "

@@ -1171,6 +1171,9 @@ def test_fan_epic(td):
     assert repo.tickets() == ["HER-9"]
     notes = repo.prompt("HER-9-s5.retrieve")
     assert "Upstream delivery notes" in notes and "Shipped part 2 as PART2X." in notes and "Shipped part 4 as PART4X." in notes, notes
+    shipped = [ln for ln in notes.splitlines() if ln.startswith("Files it changed: ")]
+    assert len(shipped) == 3 and "f2.txt" in shipped[0] and "f4.txt" in shipped[2], shipped
+    assert not any("archive/" in ln for ln in shipped), "a subtask's own record is not what it shipped"
     assert "Never switch, rebase, reset, merge or push" in notes and "merges your branch when the wave ends" in notes
     assert "Upstream delivery notes" not in repo.prompt("HER-9-s1.retrieve"), "no deps, no notes"
     tip = repo.git("rev-parse", "main")
@@ -1178,7 +1181,7 @@ def test_fan_epic(td):
     metrics = subprocess.run([sys.executable, os.path.join(SCRIPTS, "wf_metrics.py"), "--runs-dir", "archive", "--no-transcripts"],
                              cwd=repo.root, capture_output=True, text=True)
     assert metrics.returncode == 0, metrics.stderr
-    assert len(repo.prompt("HER-9.decompose")) <= 3072
+    assert len(repo.prompt("HER-9.decompose")) <= 3072, len(repo.prompt("HER-9.decompose"))
 
 
 def test_linear_epic(td):

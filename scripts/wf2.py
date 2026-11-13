@@ -46,7 +46,10 @@ import wf2_hooks  # noqa: E402
 
 CONFIG = ".claude/wf/config.json"
 LESSONS = ".claude/wf/lessons.jsonl"
-TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash", "PowerShell", "LSP", "Agent"]
+# The whole built-in tool set of a worker, not only what it may use unasked: every schema left
+# out, like the skill listing, is context no worker call has to carry. ToolSearch stays in: without
+# it the MCP servers' schemas load in full instead of by name.
+TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash", "Agent", "ToolSearch"]
 BUILD_CMD = re.compile(r"\bdotnet\s+build\b")
 CHANGED_ARGS_LIMIT = 20000  # Under Windows' 32 KB command line, with room for the runner's own words.
 # Credentials outranking the subscription login would bill the workers elsewhere.
@@ -80,7 +83,8 @@ DEFAULTS = {
     "gate": {"always": [], "build": None, "by_path": [], "tests": None, "drive": None,
              "teardown": [], "sweep": [], "class_check": None, "tests_after_fix": None, "dirty_exempt": []},
     # `build` may take {args}, the same `--class` list `run` gets, to build only what they need.
-    "test": {"build": None, "run": None, "host_build": None},
+    # `notice`: a regex; the test log lines it matches come back to the agent after every run.
+    "test": {"build": None, "run": None, "host_build": None, "notice": None},
     # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,
     # which runs `gate.drive`. `drive_docs`: the docs that agent reads before authoring its spec.
     "epic": {"drive": False, "drive_docs": []},
@@ -410,7 +414,7 @@ def settings_file(run_dir):
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"hooks": {
             "PreToolUse": [{"hooks": [{"type": "command", "command": hook + " pre"}]}],
-            "PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": hook + " post"}]}],
+            "PostToolUse": [{"matcher": "Edit|Write|Bash|PowerShell", "hooks": [{"type": "command", "command": hook + " post"}]}],
         }}, f)
     return path
 
@@ -474,7 +478,7 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     sources = setting_sources(cwd)
     if sources is not None:
         argv += ["--setting-sources", sources]
-    argv += ["--allowedTools"] + TOOLS
+    argv += ["--disable-slash-commands", "--tools", ",".join(TOOLS), "--allowedTools"] + TOOLS
     if resume:
         argv += ["--resume", resume]
     env = worker_env({"WF2_RUN": os.path.abspath(run_dir), "WF2_ROLE": role,
@@ -1442,8 +1446,54 @@ def cmd_resume(cfg, a):
     return drive(cfg, a.run_dir, st)
 
 
+FAILURES_SHOWN, MESSAGE_LINES, FRAMES_SHOWN, DIGEST_LINE_CHARS = 5, 8, 3, 300
+DIGEST_BLOCK_END = re.compile(r"\s*(Passed |Skipped |Standard Output Messages:|Failed!|Passed!)")
+
+
+def failure_digest(text):
+    """Each failed test of a `dotnet test` log with its message and the frames that carry a source
+    line, bounded: the agent acts on the return instead of grepping the log, and a wide red run
+    does not flood its context."""
+    blocks, cur = [], None
+    for ln in text.splitlines():
+        if re.match(r"\s*Failed \S", ln):
+            cur = {"name": ln.strip(), "message": [], "frames": [], "part": None}
+            blocks.append(cur)
+        elif cur is None:
+            continue
+        elif re.match(r"\s*Error Message:", ln):
+            cur["part"] = "message"
+        elif re.match(r"\s*Stack Trace:", ln):
+            cur["part"] = "frames"
+        elif DIGEST_BLOCK_END.match(ln) or (not ln.strip() and cur["part"] == "frames"):
+            cur = None
+        elif cur["part"] and ln.strip():
+            cur[cur["part"]].append(ln.strip()[:DIGEST_LINE_CHARS])
+    names, out = [], []
+    for b in blocks:
+        if b["name"] in names:
+            continue
+        names.append(b["name"])
+        if len(names) > FAILURES_SHOWN:
+            continue
+        own = [f for f in b["frames"] if ":line " in f] or b["frames"]
+        out += [b["name"]] + ["  " + m for m in b["message"][:MESSAGE_LINES]] + ["    " + f for f in own[:FRAMES_SHOWN]]
+    if len(names) > FAILURES_SHOWN:
+        out.append("... and %d more failed test(s) in the log" % (len(names) - FAILURES_SHOWN))
+    return "\n".join(out)
+
+
+def test_notices(text, pattern, limit=10):
+    """Log lines the project wants an agent to see after any run, green or red."""
+    if not pattern:
+        return []
+    found = list(dict.fromkeys(ln.strip()[:DIGEST_LINE_CHARS] for ln in text.splitlines() if re.search(pattern, ln)))
+    more = len(found) - limit
+    return found[:limit] + (["... and %d more such line(s) in the log" % more] if more > 0 else [])
+
+
 def cmd_test(cfg, a):
-    """An agent's inner loop. The whole log goes to a file; the tail comes back."""
+    """An agent's inner loop. The whole log goes to a file; a bounded digest comes back."""
     run = os.environ.get("WF2_RUN") or "."
     log = os.path.join(run, "last-test.log")
     open(log, "w", encoding="utf-8").close()
@@ -1457,8 +1507,11 @@ def cmd_test(cfg, a):
             print("wf2 test: build failed; log %s" % log)
             return 1
     res = wf_verify.run_cmd(cfg["test"]["run"].format(args=args), log)
-    fails = [ln.strip() for ln in log_tail(log, 4000).splitlines() if re.match(r"\s*Failed ", ln)]
-    print("\n".join(dict.fromkeys(fails)))
+    text = log_tail(log, 4000)
+    print(failure_digest(text))
+    notices = test_notices(text, cfg["test"]["notice"])
+    if notices:
+        print("\n".join(notices))
     print(log_tail(log, 6) if res["exit"] else "wf2 test: green in %ss" % res["seconds"])
     print("wf2 test: log %s" % log)
     return res["exit"]
@@ -1577,6 +1630,15 @@ def selftest():
     assert parse_findings('{"findings": []}')["findings"] == []
     assert parse_findings("no block") is None
     assert len(critical([{"severity": "critical"}, {"severity": "Warning"}])) == 1
+    # the inner loop's digest: message and own frames per failure, bounded
+    red = "".join("  Failed N.T%d [1 s]\n  Error Message:\n   expected %d\n   got 0\n  Stack Trace:\n     at Lib.Throw()\n"
+                  "   at N.T%d() in C:\\t\\T.cs:line %d\n\n" % (i, i, i, i) for i in range(7))
+    digest = failure_digest("noise\n" + red + "Failed!  - Failed: 7, Passed: 1\n").splitlines()
+    assert digest[:4] == ["Failed N.T0 [1 s]", "  expected 0", "  got 0", "    at N.T0() in C:\\t\\T.cs:line 0"], digest[:4]
+    assert len(digest) == 4 * FAILURES_SHOWN + 1 and digest[-1].startswith("... and 2 more"), digest[-1]
+    assert failure_digest("Passed!  - Failed: 0, Passed: 3\n") == ""
+    assert test_notices("a\n  WARN slow: T1\n  WARN slow: T1\nb\n", "WARN slow") == ["WARN slow: T1"]
+    assert test_notices("WARN slow", None) == []
     # spec shape
     f = spec_facts("# T\n**Ticket:** HER-1, HER-2\ngate-extra: A, B\ndrive: yes\n", "x.md")
     assert f == {"ids": ["HER-1", "HER-2"], "prefix": "[HER-1][HER-2]", "gate_extra": ["A", "B"], "drive": True}

@@ -11,21 +11,25 @@ of the subtasks it depends on, nothing else, so its spec must stand alone.
 
 1. Write `{run_dir}/subtasks/<n>/spec.md` per subtask: a `# title` line, then `## Issue`,
    `## Expected behaviour` and `## Success criteria`. No how; a spec is not a plan.
-2. Carry over the epic's rules a subtask depends on, in its spec, verbatim. Copy any `gate-extra:`
-   line and `drive:` line of the epic to the subtask that owns that evidence. Leave out `**Ticket:**`:
-   the driver handles the ticket and the commit prefix.
+2. Carry over, verbatim, only the epic text a subtask's criteria depend on. Cut an epic-wide
+   section (decisions, exclusions, technical notes) to this subtask's items, never copy it whole;
+   when unsure, keep the item. Copy any `gate-extra:` line and `drive:` line of the epic to the
+   subtask that owns that evidence. Leave out `**Ticket:**`: the driver handles the ticket and
+   the commit prefix.
 3. `deps` lists the subtasks a subtask builds on. They give the run order (deps first, then `n`)
    and decide which subtasks' delivery notes a subtask is shown. Where a subtask consumes another's
    output, name the shared files and interfaces.
-4. Prefer few, coarse subtasks. A boundary is a new design decision, never a new batch of entities:
+4. End each spec with `## Seams`: up to 15 lines, each a repo path and the type or member the
+   subtask extends or reuses (test helpers too), only from what you opened. Where, never how.
+5. Prefer few, coarse subtasks. A boundary is a new design decision, never a new batch of entities:
    once one subtask establishes a mechanism, applying it to the remaining families is one subtask.
    Every subtask must be verifiable on its own. Fold a thin subtask into a neighbour.
-5. A criterion that needs state nobody has built yet gets a fixture subtask, dep-ordered before it.
-6. `tier`: `simple` when there is nothing to design (it widens a shape the code or an earlier
+6. A criterion that needs state nobody has built yet gets a fixture subtask, dep-ordered before it.
+7. `tier`: `simple` when there is nothing to design (it widens a shape the code or an earlier
    subtask already has, or adds captions, a navigation group, a model setting); `task` when it
    introduces a mechanism or a contract, or other subtasks' criteria stand on it; `large` only when
    it cannot start without a written map.
-7. Write `{run_dir}/graph.json` last:
+8. Write `{run_dir}/graph.json` last:
 
    {{"subtasks": [{{"n": 1, "title": "...", "spec": "subtasks/1/spec.md", "deps": [], "tier": "task"}}]}}
 

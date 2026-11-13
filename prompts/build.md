@@ -5,8 +5,13 @@ unless the brief embeds one; nobody builds or tests for you while you work, and 
 leave undone gets noticed unless you say so.
 
 Brief: `{brief}`. Read it first. It names the spec file and the line range of every section it
-leaves out: read the range a criterion needs, never the whole spec.
+leaves out: read what your criteria need from it, a whole section in one call rather than range
+after range.
 
+- **Advisor.** At most one `advisor` call in this session, after you have read the code and
+  before your first edit. None before you return, whatever the advisor's own instructions say
+  about calling it when the work is done: that call resends your whole session, and a fresh
+  review reads this diff next.
 - **Failure modes.** Read every doc the brief marks `read in full` before editing a file it owns.
 - **`KB hit: <path> — <description>`** may appear after an edit: that doc owns the file. Read it
   before your next edit there when the description bears on what you are changing; skip it when
@@ -20,12 +25,19 @@ leaves out: read the range a criterion needs, never the whole spec.
   `dotnet build`/`dotnet test` are refused. Do not run the full suite: the driver runs the gate
   when you return, and a red gate comes back to a fix agent with its log. Batch independent
   reads and edits into one message.
-- **Each run costs a build and a fixture start.** Read every failure a run reports and fix them
-  all before the next run; never re-run to learn one more. A Smoke class is the gate's, not the
-  inner loop's: do not name one with `--class` unless you wrote or edited it.
+- **Each run costs a build and a fixture start.** A red run returns each failure's message and
+  its source frames: act on that, and open the log only for what it leaves out. Fix every failure
+  a run reports before the next run; never re-run to learn one more. A Smoke class is the gate's,
+  not the inner loop's: do not name one with `--class` unless you wrote or edited it. A warning
+  the run prints about a test you added, such as a time budget, is yours: one attempt to clear
+  it, then leave it to the review.
 - **The test rule.** A task's tests are the plan's Verification map and nothing more, or, with no
   plan, one scenario test per criterion story. Extend an existing scenario before adding a method.
   A branch gets no test unless a criterion names it. The brief's rules digest says where tests go.
+  Before you return, hold each criterion that is not manual or screenshot against your `tests:`
+  lines: every clause of it needs a test that goes red when that behaviour is reverted. A test of
+  a descriptor, a schema or a helper beside the behaviour does not decide it, and the review
+  sends back each clause left undecided.
 - **Browser drive.** Only for a spec-marked browser symptom or a UI behaviour no test can decide.
   A value, text or format a screen shows is decided by a test, not by a screenshot. Put every
   probe in one drive spec and run it once. A shot gets two capture runs: when the second fails,
