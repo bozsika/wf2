@@ -61,19 +61,21 @@ DEFAULTS = {
     "claude_cmd": None,
     "permission_mode": "auto",
     "agent_timeout_s": 4 * 3600,
+    # `advisor`: false takes the advisor tool away from the role's sessions; true leaves whatever
+    # the user's settings give a worker. Off is enforced; how often an on role calls it is not.
     "agents": {
-        "retrieve": {"model": "haiku", "effort": "medium"},
-        "plan": {"model": "opus", "effort": "medium"},
-        "build": {"model": "opus", "effort": "medium"},
-        "fix": {"model": "opus", "effort": "medium"},
-        "review": {"model": "opus", "effort": "medium"},
-        "comment": {"model": "haiku", "effort": "medium"},
-        "writeback": {"model": "sonnet", "effort": "medium"},
-        "decompose": {"model": "opus", "effort": "medium"},
-        "merge": {"model": "opus", "effort": "medium"},
-        "spec": {"model": "sonnet", "effort": "medium"},
-        "drive": {"model": "sonnet", "effort": "medium"},
-        "order": {"model": "opus", "effort": "medium"},
+        "retrieve": {"model": "haiku", "effort": "medium", "advisor": False},
+        "plan": {"model": "opus", "effort": "medium", "advisor": True},
+        "build": {"model": "opus", "effort": "medium", "advisor": True},
+        "fix": {"model": "opus", "effort": "medium", "advisor": False},
+        "review": {"model": "opus", "effort": "medium", "advisor": True},
+        "comment": {"model": "haiku", "effort": "medium", "advisor": False},
+        "writeback": {"model": "sonnet", "effort": "medium", "advisor": False},
+        "decompose": {"model": "opus", "effort": "medium", "advisor": True},
+        "merge": {"model": "opus", "effort": "medium", "advisor": False},
+        "spec": {"model": "sonnet", "effort": "medium", "advisor": False},
+        "drive": {"model": "sonnet", "effort": "medium", "advisor": False},
+        "order": {"model": "opus", "effort": "medium", "advisor": False},
     },
     # Rounds per agent; 0 records only. Hard ceiling is twice the cap, or `uncapped_ceiling`.
     "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0, "decompose": 40, "merge": 0, "order": 40},
@@ -87,7 +89,9 @@ DEFAULTS = {
     "test": {"build": None, "run": None, "host_build": None, "notice": None},
     # `drive`: an epic's subtasks leave their browser checks to one drive agent on the merged tree,
     # which runs `gate.drive`. `drive_docs`: the docs that agent reads before authoring its spec.
-    "epic": {"drive": False, "drive_docs": []},
+    # `spec_check`: an epic of at least `min_epic_bytes` whose subtask specs total more than `max_ratio`
+    # times its own size has its decompose asked once to trim them.
+    "epic": {"drive": False, "drive_docs": [], "spec_check": {"min_epic_bytes": 30000, "max_ratio": 2.0}},
     "test_command": "scoped",
     "test_next": {},
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that
@@ -408,14 +412,20 @@ def sweep_lock(cfg, poll_s=None):
 
 
 # ---------------------------------------------------------------- worker sessions
-def settings_file(run_dir):
+def settings_file(run_dir, role, advisor=True):
+    """The role's `--settings` file: the hooks, and for a role without the advisor an empty
+    `advisorModel`, which takes the tool away. An absent key leaves the user's setting in force,
+    and null does not remove the tool. One file per role, so two roles of a run never share one."""
     hook = 'python "%s"' % os.path.join(SCRIPTS, "wf2_hooks.py").replace("\\", "/")
-    path = os.path.join(run_dir, "worker-settings.json")
+    settings = {"hooks": {
+        "PreToolUse": [{"hooks": [{"type": "command", "command": hook + " pre"}]}],
+        "PostToolUse": [{"matcher": "Edit|Write|Bash|PowerShell", "hooks": [{"type": "command", "command": hook + " post"}]}],
+    }}
+    if not advisor:
+        settings["advisorModel"] = ""
+    path = os.path.join(run_dir, "worker-settings-%s.json" % role)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"hooks": {
-            "PreToolUse": [{"hooks": [{"type": "command", "command": hook + " pre"}]}],
-            "PostToolUse": [{"matcher": "Edit|Write|Bash|PowerShell", "hooks": [{"type": "command", "command": hook + " post"}]}],
-        }}, f)
+        json.dump(settings, f)
     return path
 
 
@@ -474,7 +484,8 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     ceiling = (cap * 2 if cap else cfg["uncapped_ceiling"]) + transcript_before
     argv = claude_cmd(cfg) + ["-p", "--output-format", "json", "--model", agent["model"],
                               "--effort", agent["effort"], "--permission-mode", cfg["permission_mode"],
-                              "--settings", settings_file(run_dir), "--max-turns", str(ceiling)]
+                              "--settings", settings_file(run_dir, role, agent.get("advisor", True)),
+                              "--max-turns", str(ceiling)]
     sources = setting_sources(cwd)
     if sources is not None:
         argv += ["--setting-sources", sources]
@@ -514,15 +525,20 @@ def run_agent(cfg, run_dir, role, prompt, cap=0, resume=None, env_extra=None, ph
     return res
 
 
+def session_record(res):
+    """What a phase record keeps of one agent session."""
+    return {k: res.get(k) for k in (
+        "role", "session_id", "subtype", "rounds", "api_calls", "peak_ctx", "cache_read", "output",
+        "cost_usd", "num_turns", "wall_s", "capped") + wf_cost.SESSION_KEYS}
+
+
 def record(run_dir, phase, attempt, res):
     """Agent figures on the phase's last record, so metrics keep working from the manifest."""
     m = wf_manifest.load(run_dir)
     recs = [p for p in m["phases"] if p["phase"] == phase and p["attempt"] == attempt]
     if recs:
         rec = recs[-1]
-        rec["sessions"] = rec.get("sessions", []) + [{k: res.get(k) for k in (
-            "role", "session_id", "subtype", "rounds", "api_calls", "peak_ctx", "cache_read", "output",
-            "cost_usd", "num_turns", "wall_s", "capped")}]
+        rec["sessions"] = rec.get("sessions", []) + [session_record(res)]
         if res.get("peak_ctx") is not None:
             rec["agent_tokens"] = max(rec.get("agent_tokens") or 0, res["peak_ctx"])
         wf_manifest.save(run_dir, m)
@@ -1620,6 +1636,16 @@ sys.exit(1 if out["subtype"] != "success" else 0)
 
 def selftest():
     import tempfile
+    # worker settings: a role without the advisor gets the empty model beside the same hooks
+    with tempfile.TemporaryDirectory() as td:
+        paths = [settings_file(td, "fix", False), settings_file(td, "build", True)]
+        assert [os.path.basename(p) for p in paths] == ["worker-settings-fix.json", "worker-settings-build.json"], paths
+        with open(paths[0], encoding="utf-8") as f_off, open(paths[1], encoding="utf-8") as f_on:
+            off, on = json.load(f_off), json.load(f_on)
+        assert off["advisorModel"] == "" and off["hooks"] == on["hooks"] and set(on["hooks"]) == {"PreToolUse", "PostToolUse"}, off
+        assert "advisorModel" not in on, on
+    assert sorted(r for r, a in DEFAULTS["agents"].items() if a["advisor"]) == ["build", "decompose", "plan", "review"]
+    assert merged(DEFAULTS, {"agents": {"fix": {"model": "sonnet"}}})["agents"]["fix"]["advisor"] is False, "a model override keeps the switch"
     # return shapes
     r = parse_return("```\nDONE\nsubject: Fix the thing\nChanged x.\n\ntests:\n- c1 -> T1\ngaps:\n- none\nmanual:\n- look at it\n```")
     assert r["status"] == "DONE" and r["subject"] == "Fix the thing" and r["summary"] == ["Changed x."]

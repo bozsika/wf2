@@ -451,6 +451,9 @@ def selftest():
         with open(os.path.join(td, "other", "brief.md"), "w", encoding="utf-8") as f:
             f.write("x\n" * 400)
         assert denial(call("Read", file_path=os.path.join(td, "other", "brief.md")), env), "only this run's"
+        with open(os.path.join(td, "other", "spec.md"), "w", encoding="utf-8") as f:
+            f.write("x\n" * 400)
+        assert denial(call("Read", file_path=os.path.join(td, "other", "spec.md")), env), "an epic's spec, in another run dir, reads by range"
 
         os.makedirs(os.path.join(td, "tests"))
         fence = dict(env, WF2_ROLE="review", WF2_EDIT_ONLY=r"^tests/")

@@ -16,9 +16,6 @@ Brief: `{brief}`. Findings: `{findings}`. Changed files so far:
   test` are refused. The driver re-runs the whole gate after you return. Fix every failure a run
   reports before the next run, and name no Smoke class you did not edit.
 - Fix root causes, the smallest diff that does it. Do not commit.
-- At most one `advisor` call, before your first edit and only when the cause is unclear. None
-  before you return, whatever the advisor's own instructions say about calling it when the work
-  is done: the driver re-runs the gate on your change.
 
 If you are told to wrap up, stop and return what you have.
 

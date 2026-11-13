@@ -1136,8 +1136,8 @@ def fan_script(extra=None):
     return script
 
 
-def write_epic_spec(repo, name="epic.md", ticket=True):
-    repo.write(name, "# Epic\n\n%s\n## Issue\ni\n\n## Success criteria\n- c\n" % ("**Ticket:** HER-9" if ticket else ""))
+def write_epic_spec(repo, name="epic.md", ticket=True, body="## Issue\ni\n\n## Success criteria\n- c\n"):
+    repo.write(name, "# Epic\n\n%s\n%s" % ("**Ticket:** HER-9" if ticket else "", body))
     repo.git("add", "-A")
     repo.git("commit", "-qm", "epic spec")
     for s in repo.slot_paths:
@@ -1266,6 +1266,112 @@ def test_epic_drive(td):
     rec = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
     assert [p["status"] for p in rec["phases"] if p["phase"] == "epic-drive"] == ["pass"], rec["phases"]
     assert repo.tickets() == ["HER-9"]
+
+
+EPIC_NOTES = ["Note %d: one long line of the epic-wide technical notes, the same for every part." % i for i in range(1, 11)]
+EPIC_CRITERIA = ["- criterion %d of the epic, which subtask %d owns and must carry word for word" % (n, n) for n in (1, 2)]
+TRIM_CFG = {"epic": {"spec_check": {"min_epic_bytes": 300, "max_ratio": 1.5}}}
+
+
+def trim_specs(n, notes, criteria=EPIC_CRITERIA):
+    """The decompose agent's subtask specs for an epic of EPIC_NOTES: each carries `notes` and its own criterion."""
+    return {"{run}/subtasks/%d/spec.md" % i: "# Part %d\n## Issue\ni\n## Technical notes\n%s\n## Success criteria\n%s\n"
+            % (i, "\n".join(notes), criteria[i - 1]) for i in range(1, n + 1)}
+
+
+def trim_repo(td, name, second, n=2, cfg=TRIM_CFG):
+    """An epic whose decompose first copies every note into each of `n` subtask specs; `second` is
+    what its session does when the driver asks it to trim. Returns the repo and the batch's result."""
+    first = dict(chain_graph(n), **trim_specs(n, EPIC_NOTES))
+    script = {"HER-9": {"decompose": [{"write": first, "result": "DECOMPOSED"}, second]}}
+    for i in range(1, n + 1):
+        script["HER-9-s%d" % i] = {"build": [build({"f%d.txt" % i: "%d\n" % i}, "Add part %d" % i)]}
+    repo = Repo(td, name, script, slots=1, cfg=cfg)
+    write_epic_spec(repo, body="## Issue\ni\n\n## Technical notes\n%s\n\n## Success criteria\n%s\n"
+                    % ("\n".join(EPIC_NOTES), "\n".join(EPIC_CRITERIA[:n])))
+    r = repo.driver("batch", "--kind", "epic", "epic.md", "--slots", "1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    return repo, r
+
+
+def spec_check(repo):
+    return json.loads(repo.git("show", "main:archive/HER-9/decompose-check.json"))
+
+
+def test_spec_report(td):
+    """The report over an epic and its subtask specs: the ratio, a section most subtasks copied whole,
+    a criterion none carries, a re-wrapped and a twice-carried criterion that are not lost, and a
+    seam path the checkout lacks."""
+    rd = os.path.join(td, "specreport")
+    notes = ["Note %d: a long line of the epic-wide notes that the subtasks were given whole." % i for i in range(1, 7)]
+    own = ["Own %d: a long line that only the first subtask needs for its criteria." % i for i in range(1, 4)]
+    files = {
+        "spec.md": "# Epic\n\n## Issue\ni\n\n## Technical notes\n%s\n### Part one\n%s\n## Success criteria\n"
+                   "- criterion one, wrapped over\n  two lines of the epic spec\n- criterion two is carried by two subtasks\n"
+                   "- criterion three went missing\n" % ("\n".join(notes), "\n".join(own)),
+        "subtasks/1/spec.md": "# One\n## Expected behaviour\n### Technical notes\n%s\n%s\n## Success criteria\n"
+                              "- criterion one, wrapped over two lines\n  of the epic spec\n- criterion two is carried by two subtasks\n"
+                              "## Seams\n- `src/here.cs`: `Here`\n- `src/gone.cs`: `Gone.Member`\n- the helper, by name only\n"
+                              % ("\n".join(notes), "\n".join(own)),
+        "subtasks/2/spec.md": "# Two\n### Technical notes\n%s\n## Success criteria\n- criterion two is carried by two subtasks\n"
+                              "## Seams\n- src/here.cs: Here\n" % "\n".join(notes[:5]),
+        "subtasks/3/spec.md": "# Three\n## Success criteria\n- a criterion of its own\n",
+        "src/here.cs": "x"}
+    for rel, body in files.items():
+        os.makedirs(os.path.dirname(os.path.join(rd, rel)), exist_ok=True)
+        with open(os.path.join(rd, rel), "w", encoding="utf-8", newline="\n") as f:
+            f.write(body)
+    graph = {"subtasks": [{"n": n, "spec": "subtasks/%d/spec.md" % n, "deps": []} for n in (1, 2, 3)]}
+    r = batch.spec_report(graph, rd, root=rd)
+    sizes = [os.path.getsize(os.path.join(rd, "subtasks/%d/spec.md" % n)) for n in (1, 2, 3)]
+    assert r["subtask_bytes"] == sum(sizes) and r["epic_bytes"] == os.path.getsize(os.path.join(rd, "spec.md")), r
+    assert r["ratio"] == round(sum(sizes) / r["epic_bytes"], 2), r
+    assert [(x["heading"], x["lines"]) for x in r["shared"]] == [("## Technical notes", "6-12")], r["shared"]
+    assert r["lost"] == ["- criterion three went missing"], r["lost"]
+    assert r["seams_missing"] == {"1": ["src/gone.cs"]}, r["seams_missing"]
+    with open(os.path.join(rd, "graph.json"), "w", encoding="utf-8") as f:
+        json.dump(graph, f)
+    assert batch.load_graph(rd) == (graph, []) and batch.load_graph(os.path.join(rd, "src"))[0] is None
+    ask = batch.trim_prompt(r, rd, 2.0)
+    assert "- `## Technical notes`: epic lines 6-12" in ask and "\n- criterion three went missing\n" in ask, ask
+    assert "- subtask 1: src/gone.cs" in ask and "{" not in ask, ask
+    assert "do not exist" not in batch.trim_prompt(dict(r, seams_missing={}, lost=[]), rd, 2.0)
+
+
+def test_decompose_trim(td):
+    """Subtask specs over the ratio: the decompose session is asked once to trim them, told which epic
+    section they share, and its second result is what the subtasks build from. A trim that drops a
+    criterion, and one that is capped, put the first specs back. An epic under the size floor is left alone."""
+    thin = trim_specs(2, EPIC_NOTES[:1])
+    repo, r = trim_repo(td, "trim", {"write": thin, "result": "DECOMPOSED\n1 0\n2 0"})
+    asked = repo.prompt("HER-9.decompose").split("=====")
+    assert len(asked) == 3 and "`## Technical notes`: epic lines" in asked[1] and "graph.json` as it is" in asked[1], asked[1:]
+    assert repo.git("show", "main:archive/HER-9/subtasks/2/spec.md") == thin["{run}/subtasks/2/spec.md"].strip()
+    check = spec_check(repo)
+    assert check["trim"] == "kept" and check["first_ratio"] > 1.5 > check["ratio"] and not check["lost"], check
+    rec = [p for p in wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))["phases"] if p["phase"] == "decompose"]
+    assert len(rec) == 1 and rec[0]["spec_ratio"] == check["ratio"] and len(rec[0]["sessions"]) == 2, rec
+    assert "asking the decompose to trim" in r.stdout and "specs stay at" not in r.stdout, r.stdout
+    notes = repo.prompt("HER-9-s1.retrieve")
+    assert "## Epic spec" in notes and "/HER-9/spec.md` is the epic this subtask was cut from" in notes, notes
+    assert not repo.has("archive/HER-9/decompose-first/graph.json"), "the copy set aside is gone"
+
+    fat = trim_specs(2, EPIC_NOTES)["{run}/subtasks/2/spec.md"].strip()
+    dropped = trim_specs(2, EPIC_NOTES[:1], [EPIC_CRITERIA[0], "- reworded beyond recognition"])
+    repo, r = trim_repo(td, "trimlost", {"write": dropped, "result": "DECOMPOSED"})
+    assert repo.git("show", "main:archive/HER-9/subtasks/2/spec.md") == fat, "a trim that cost a criterion is undone"
+    check = spec_check(repo)
+    assert check["trim"] == "restored: the trim lost 1 criteria" and check["ratio"] > 1.5, check
+    assert "specs stay at" in r.stdout, r.stdout
+
+    repo, r = trim_repo(td, "trimcapped", {"write": thin, "subtype": "error_max_turns"})
+    assert repo.git("show", "main:archive/HER-9/subtasks/2/spec.md") == fat, "a trim that was cut short is undone"
+    assert spec_check(repo)["trim"] == "restored: the trim did not finish", spec_check(repo)
+
+    repo, r = trim_repo(td, "trimsmall", {"result": "DECOMPOSED"}, cfg=None)
+    assert len(repo.prompt("HER-9.decompose").split("=====")) == 2, "a small epic's decompose is not asked again"
+    check = spec_check(repo)
+    assert "trim" not in check and check["ratio"] > 1.5, check
 
 
 def test_plan_errors(td):
@@ -1789,7 +1895,7 @@ def test_dirty_exempt(td):
 
 
 def main():
-    for name in ("decompose.md", "merge.md", "spec-ticket.md", "order.md"):
+    for name in ("decompose.md", "decompose-trim.md", "merge.md", "spec-ticket.md", "order.md"):
         assert os.path.getsize(os.path.join(PROMPTS, name)) <= 3072, name
     assert batch.graph_errors({"subtasks": [{"n": 1, "deps": [1], "spec": "x"}]}, ".") == ["subtask 1 has no spec at x"]
     if os.name == "nt":
@@ -1801,12 +1907,12 @@ def main():
         finally:
             wf_verify.shutil.which = real
     wf2_hooks.selftest()
-    tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_plan_errors, test_two_slot_queue, test_slot_stacks,
+    tests = [test_locks, test_gate_plan, test_agent_process, test_slot_add, test_plan_errors, test_spec_report, test_two_slot_queue, test_slot_stacks,
              test_wave_barrier, test_integration_unchecked, test_conflict_parks, test_abort_keeps_user_files, test_unresolved_conflicts,
              test_agent_edits_outside, test_agent_moves_head, test_partial_park, test_wave_build_red, test_resume_mid_build,
              test_resume_mid_merge, test_merge_refused, test_dirty_checkout_at_close, test_dirty_slot_leaves_pool, test_stopped_run,
              test_stopped_keeps_slot, test_half_epic_stays, test_retry_rewaves, test_behind_slot_waits, test_fan_epic, test_linear_epic,
-             test_epic_conflict, test_epic_drive, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
+             test_epic_conflict, test_epic_drive, test_decompose_trim, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
              test_resume_epic, test_epic_dirty_resume, test_unmerged_tip_refused, test_parked_kept, test_agent_commit_not_merged,
              test_ticket_once, test_ticket_failed, test_ticket_shell, test_archive_locked, test_dirty_exempt]
     only = os.environ.get("WF2_SELFTEST_ONLY")

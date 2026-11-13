@@ -53,25 +53,48 @@ def first_text(content):
 HEAD_SCAN_LINES = 10
 
 
+CTX_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
+SHELL_TOOLS = ("Bash", "PowerShell")
+# A shell command that writes a file: an in-place sed, a heredoc (into an interpreter or a
+# `cat >`), a PowerShell content cmdlet, an applied patch. A bare redirect is left out: it is
+# far more often a log than an edit, and one false match dates the first edit at call 3.
+SHELL_EDIT = re.compile(r"\bsed\s(?:[^|;&]*\s)?-[a-zA-Z]*i\b|<<-?\s*['\"]?\w|\b(?:Set|Add)-Content\b"
+                        r"|\bOut-File\b|\bgit\s+apply\b")
+SESSION_KEYS = ("first_edit_call", "first_edit_ctx", "advisor_calls", "advisor_after_edit")
+
+
+def request_ctx(u):
+    """Context size of one API request. A server-tool (advisor) request sums its iterations;
+    the context is the largest single one."""
+    return max(sum(it.get(k, 0) for k in CTX_KEYS) for it in (u.get("iterations") or [u]))
+
+
 def fold_usage(rec, reqs):
     """Sum one usage per API request into rec."""
-    ctx_keys = ("input_tokens", "cache_creation_input_tokens",
-                "cache_read_input_tokens", "output_tokens")
     for u in reqs.values():
         rec["api_calls"] += 1
         rec["output"] += u.get("output_tokens", 0)
         rec["cache_write"] += u.get("cache_creation_input_tokens", 0)
         rec["cache_read"] += u.get("cache_read_input_tokens", 0)
-        # A server-tool (advisor) request sums its iterations; the context is the
-        # largest single one.
-        rec["peak_ctx"] = max([rec["peak_ctx"]] + [
-            sum(it.get(k, 0) for k in ctx_keys) for it in (u.get("iterations") or [u])])
+        rec["peak_ctx"] = max(rec["peak_ctx"], request_ctx(u))
+
+
+def is_edit(block):
+    """Whether a tool_use block writes a file: an edit tool, or a shell command that does."""
+    if block.get("name") in EDIT_TOOLS:
+        return True
+    cmd = (block.get("input") or {}).get("command")
+    return block.get("name") in SHELL_TOOLS and isinstance(cmd, str) and bool(SHELL_EDIT.search(cmd))
 
 
 def session_usage(path):
-    """Usage of one session transcript, however it was launched."""
+    """Usage of one session transcript, however it was launched. `first_edit_call` and
+    `first_edit_ctx` are the 1-based index and the context size of the first API call that
+    edits a file, None when none did. `advisor_calls` counts the advisor uses, each id once;
+    `advisor_after_edit` those made in a later call than the first edit."""
     rec = {"api_calls": 0, "output": 0, "cache_write": 0, "cache_read": 0, "peak_ctx": 0}
-    reqs = {}
+    reqs, edit_key, advisor = {}, None, {}
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f):
             try:
@@ -81,9 +104,24 @@ def session_usage(path):
             if not isinstance(row, dict) or row.get("type") != "assistant":
                 continue
             msg = row.get("message") or {}
-            if msg.get("usage"):
-                reqs[row.get("requestId") or msg.get("id") or n] = msg["usage"]
+            if not msg.get("usage"):
+                continue
+            key = row.get("requestId") or msg.get("id") or n
+            reqs[key] = msg["usage"]
+            content = msg.get("content")
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "server_tool_use" and b.get("name") == "advisor":
+                    advisor.setdefault(b.get("id") or (key, len(advisor)), key)
+                elif b.get("type") == "tool_use" and edit_key is None and is_edit(b):
+                    edit_key = key
     fold_usage(rec, reqs)
+    call = {key: i for i, key in enumerate(reqs, 1)}
+    rec["first_edit_call"] = call.get(edit_key)
+    rec["first_edit_ctx"] = request_ctx(reqs[edit_key]) if edit_key in reqs else None
+    rec["advisor_calls"] = len(advisor)
+    rec["advisor_after_edit"] = sum(1 for key in advisor.values() if edit_key in call and call[key] > call[edit_key])
     return rec
 
 
@@ -264,6 +302,45 @@ def selftest():
         assert norm_match("HER-272") == "HER-272"
         m = report([os.path.join(td, "proj")], match=["tasks/archive/HER-1-run3"])
         assert len(m["phase_dispatches"]) == 2, m
+
+        # A session: the first edit is the shell heredoc of call 3, whose request streams a
+        # text block first; one advisor use before it and two after, and an id that two
+        # streamed rows repeat counts once.
+        def row(req, ctx, *blocks):
+            return {"type": "assistant", "requestId": req, "message": {
+                "usage": dict(usage, cache_read_input_tokens=ctx), "content": list(blocks)}}
+
+        def tool(name, **inp):
+            return {"type": "tool_use", "id": "t-%s" % name, "name": name, "input": inp}
+
+        def advice(i):
+            return {"type": "server_tool_use", "id": "srvtoolu_%d" % i, "name": "advisor", "input": {}}
+
+        def write_session(rows):
+            path = os.path.join(td, "session.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(l) + "\n" for l in rows)
+            return path
+
+        u = session_usage(write_session([
+            {"type": "user", "message": {"content": "build it"}},
+            row("r1", 1000, tool("Bash", command="sed -n 1,200p runs/d4-partneri/spec.md > /dev/null 2>&1")),
+            row("r2", 2000, advice(1)),
+            row("r3", 3000, {"type": "text", "text": "now the edit"}),
+            row("r3", 3000, tool("Bash", command="python - <<'EOF'\nopen('a.cs', 'w').write('x')\nEOF")),
+            row("r4", 4000, tool("Edit", file_path="a.cs")),
+            row("r5", 5000, advice(2)),
+            row("r5", 5000, advice(2)),
+            row("r6", 6000, advice(3))]))
+        assert u["api_calls"] == 6 and u["first_edit_call"] == 3 and u["first_edit_ctx"] == 3125, u
+        assert u["advisor_calls"] == 3 and u["advisor_after_edit"] == 2, u
+        # no edit: no advisor call is after it, and the two edit keys are None, not 0
+        u = session_usage(write_session([row("r1", 1000, advice(1)), row("r2", 1000, tool("Read", file_path="a"))]))
+        assert [u[k] for k in SESSION_KEYS] == [None, None, 1, 0], u
+        assert is_edit(tool("PowerShell", command="Set-Content a.cs 'x'"))
+        assert is_edit(tool("Bash", command="sed -E -i.bak s/a/b/ f"))
+        assert not is_edit(tool("Bash", command="dotnet build 2>&1 | tail -5"))
+        assert not is_edit(tool("Read", file_path="a"))
     print("wf_cost selftest OK")
 
 

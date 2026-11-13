@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Scripted metrics over all run manifests. No model. JSON on stdout."""
 import argparse
+import glob
 import json
 import os
+import statistics
 from datetime import datetime
 
 import wf_cost
@@ -67,6 +69,83 @@ def apply_transcript_tokens(manifests, cost_rows):
             elif p.get("agent_tokens"):
                 counts["manifest_fallback"] += 1
     return counts
+
+
+def started_since(manifests, since):
+    """The runs whose first phase started at or after `since` (an ISO date or timestamp). A run
+    with no readable phase start is left out: it cannot be placed."""
+    def first(m):
+        return min((p["started"] for p in m.get("phases", []) if secs(p.get("started"), p.get("started")) is not None),
+                   default="")
+    return [m for m in manifests if first(m) >= since]
+
+
+def backfill_sessions(manifests, projects_root):
+    """Give the sessions recorded before the driver kept the edit and advisor counters those
+    counters from their transcripts. Returns how many sessions it filled; a session whose
+    transcript is gone stays without them, which the report reads as unknown, never as zero."""
+    paths, filled = None, 0
+    for m in manifests:
+        for p in m.get("phases", []):
+            for s in p.get("sessions") or []:
+                if s.get("advisor_calls") is not None or not s.get("session_id"):
+                    continue
+                if paths is None:
+                    paths = {os.path.basename(f)[:-len(".jsonl")]: f
+                             for f in glob.glob(os.path.join(projects_root, "*", "*.jsonl"))}
+                path = paths.get(s["session_id"])
+                if path:
+                    usage = wf_cost.session_usage(path)
+                    s.update({k: usage[k] for k in wf_cost.SESSION_KEYS})
+                    if s.get("api_calls") is None:
+                        s["api_calls"] = usage["api_calls"]
+                    filled += 1
+    return filled
+
+
+def session_stats(manifests):
+    """What the worker sessions did, per role: advisor calls, and for builds how far in the
+    first edit came. A resumed session is recorded once per launch with figures that run from
+    its start, so only its last record counts. `counted` is the sessions whose advisor figures
+    are known; the averages and shares are over those."""
+    last = {}
+    for m in manifests:
+        for p in m.get("phases", []):
+            for i, s in enumerate(p.get("sessions") or []):
+                role = s.get("role") or p.get("agent") or p["phase"]
+                last[s.get("session_id") or (id(p), i)] = (role, s)
+    per_role = {}
+    for role, s in last.values():
+        r = per_role.setdefault(role, {"sessions": 0, "counted": 0, "advisor_calls": 0,
+                                       "advisor_after_edit_sessions": 0})
+        r["sessions"] += 1
+        if s.get("advisor_calls") is None:
+            continue
+        r["counted"] += 1
+        r["advisor_calls"] += s["advisor_calls"]
+        r["advisor_after_edit_sessions"] += bool(s.get("advisor_after_edit"))
+    for r in per_role.values():
+        c = r["counted"]
+        r["advisor_calls_per_session"] = round(r["advisor_calls"] / c, 2) if c else None
+        r["advisor_after_edit_share"] = round(r["advisor_after_edit_sessions"] / c, 3) if c else None
+
+    builds = [s for role, s in last.values() if role == "build"]
+
+    def median(key):
+        vals = [s[key] for s in builds if s.get(key) is not None]
+        return statistics.median(vals) if vals else None
+
+    firsts = [p for m in manifests for p in m.get("phases", [])
+              if p["phase"] == "review" and p.get("attempt", 1) == 1]
+    passed = sum(1 for p in firsts if p.get("status") == "pass")
+    return {
+        "per_role": per_role,
+        "build": {"sessions": len(builds), "median_api_calls": median("api_calls"),
+                  "median_first_edit_call": median("first_edit_call"),
+                  "median_first_edit_ctx": median("first_edit_ctx")},
+        "first_review": {"runs": len(firsts), "passed": passed,
+                         "pass_rate": round(passed / len(firsts), 3) if firsts else None},
+    }
 
 
 def report(manifests, token_budget=100000):
@@ -179,6 +258,7 @@ def report(manifests, token_budget=100000):
             "dirty_plugin_runs": sorted(set(dirty)),
             "mid_run_plugin_change": sorted(set(drifted)),
         },
+        "sessions": session_stats(manifests),
         "budget_violations": violations,
         "wall_clock": {
             "avg_run_s": round(sum(wall_run) / len(wall_run)) if wall_run else None,
@@ -414,6 +494,60 @@ def selftest():
             "escalations": [], "verification_source": None}])
         assert rp["wall_clock"]["per_phase_avg_s"]["verify"] == 600, rp["wall_clock"]
         assert rp["wall_clock"]["avg_run_s"] == 600, rp["wall_clock"]
+
+        # Session figures. One build called the advisor before and after its first edit, one
+        # only before; a third predates the counters and is unknown, not zero. The review was
+        # resumed: its two records are one session, read from the later one.
+        def run(rid, build, review_status, review_sessions=()):
+            return {"id": rid, "workflow": "task", "status": "done",
+                    "kb": {"docs": [], "coverage": "matched", "bytes": 0}, "escalations": [],
+                    "phases": [{"phase": "build", "attempt": 1, "status": "pass", "agent": "build",
+                                "sessions": [dict(build, role="build")]},
+                               {"phase": "review", "attempt": 1, "status": review_status,
+                                "sessions": [dict(s, role="review") for s in review_sessions]},
+                               {"phase": "review", "attempt": 2, "status": "pass", "sessions": []}]}
+        st = report([
+            run("s1", {"session_id": "b1", "api_calls": 80, "first_edit_call": 30, "first_edit_ctx": 150000,
+                       "advisor_calls": 2, "advisor_after_edit": 1}, "fail",
+                [{"session_id": "v1", "advisor_calls": 1, "advisor_after_edit": 0},
+                 {"session_id": "v1", "advisor_calls": 2, "advisor_after_edit": 0}]),
+            run("s2", {"session_id": "b2", "api_calls": 100, "first_edit_call": 40, "first_edit_ctx": 170000,
+                       "advisor_calls": 1, "advisor_after_edit": 0}, "pass"),
+            run("s3", {"session_id": "b3", "api_calls": 60}, "pass"),
+        ])["sessions"]
+        assert st["per_role"]["build"] == {
+            "sessions": 3, "counted": 2, "advisor_calls": 3, "advisor_after_edit_sessions": 1,
+            "advisor_calls_per_session": 1.5, "advisor_after_edit_share": 0.5}, st["per_role"]
+        assert st["per_role"]["review"]["sessions"] == 1, st["per_role"]
+        assert st["per_role"]["review"]["advisor_calls_per_session"] == 2.0, st["per_role"]
+        assert st["build"] == {"sessions": 3, "median_api_calls": 80, "median_first_edit_call": 35.0,
+                               "median_first_edit_ctx": 160000.0}, st["build"]
+        assert st["first_review"] == {"runs": 3, "passed": 2, "pass_rate": 0.667}, st["first_review"]
+        assert r["sessions"]["first_review"] == {"runs": 0, "passed": 0, "pass_rate": None}, r["sessions"]
+
+        # --since keeps the runs that started on or after the day; r5 has no usable start
+        recent = started_since(find_manifests(td), "2026-08-07T12")
+        assert sorted(m["id"] for m in recent) == ["r4", "r6"], [m["id"] for m in recent]
+        assert len(started_since(find_manifests(td), "2026-08-07")) == 6
+        assert started_since([{"id": "none", "phases": []}], "2026-01-01") == []
+
+        # An older session gets its counters from its transcript; one without a transcript
+        # stays unknown.
+        proj = os.path.join(td, "projects", "p1")
+        os.makedirs(proj)
+        with open(os.path.join(proj, "old1.jsonl"), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(l) + "\n" for l in [
+                {"type": "assistant", "requestId": "q1", "message": {"usage": {"input_tokens": 10}, "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}}]}},
+                {"type": "assistant", "requestId": "q2", "message": {"usage": {"input_tokens": 20}, "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": "a"}}]}}])
+        old = [{"id": "o1", "phases": [{"phase": "build", "attempt": 1, "sessions": [
+            {"role": "build", "session_id": "old1"}, {"role": "build", "session_id": "lost"},
+            {"role": "build", "session_id": "new", "advisor_calls": 0, "advisor_after_edit": 0}]}]}]
+        assert backfill_sessions(old, os.path.join(td, "projects")) == 1
+        got = old[0]["phases"][0]["sessions"]
+        assert got[0]["advisor_calls"] == 1 and got[0]["first_edit_call"] == 2 and got[0]["api_calls"] == 2, got
+        assert "advisor_calls" not in got[1] and got[2]["advisor_calls"] == 0, got
     print("wf_metrics selftest OK")
 
 
@@ -423,6 +557,8 @@ def main(argv=None):
     ap.add_argument("--token-budget", type=int, default=100000)
     ap.add_argument("--projects-root",
                     default=os.path.join(os.path.expanduser("~"), ".claude", "projects"))
+    ap.add_argument("--since", help="only runs whose first phase started at or after this ISO date or "
+                    "timestamp, e.g. the day a batch began")
     ap.add_argument("--no-transcripts", action="store_true",
                     help="skip the transcript scan; report the manifests' agent_tokens as-is")
     ap.add_argument("--selftest", action="store_true")
@@ -431,11 +567,14 @@ def main(argv=None):
         selftest()
         return
     manifests = find_manifests([d for d in args.runs_dir if os.path.isdir(d)])
+    if args.since:
+        manifests = started_since(manifests, args.since)
     out_extra = {}
     if not args.no_transcripts:
         rows = wf_cost.report(
             wf_cost.project_dirs(args.projects_root, os.getcwd()), [])["phase_dispatches"]
         out_extra["token_source"] = apply_transcript_tokens(manifests, rows)
+        out_extra["sessions_backfilled"] = backfill_sessions(manifests, args.projects_root)
     out = report(manifests, args.token_budget)
     out.update(out_extra)
     print(json.dumps(out, indent=2))

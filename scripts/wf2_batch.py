@@ -52,6 +52,13 @@ NOTE_FILES = 40
 DRIVER_LOCK = "wf2-driver"
 ORCH_LOCK = "orchestrator"
 MARKERS = "^(<<<<<<<|>>>>>>>) "
+CRITERIA_HEAD_RE = re.compile(r"## (?:Success criteria|Sikerkrit)", re.I)
+CRITERIA_RE = re.compile(r"^%s.*?$(.*?)(?=^## |\Z)" % CRITERIA_HEAD_RE.pattern, re.M | re.S | re.I)
+BULLET_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s")
+SHARED_LINE_CHARS = 40
+TRIM_SECTIONS = 5
+TRIM_NOTE_CHARS = 200
+SPEC_CHECK = "decompose-check.json"
 
 
 class GitError(Exception):
@@ -277,6 +284,104 @@ def graph_errors(graph, run_dir):
         for n in free:
             del left[n]
     return []
+
+
+def load_graph(run_dir):
+    """(graph, errors) of the run dir's graph.json; the graph is None when it does not parse."""
+    try:
+        with open(os.path.join(run_dir, "graph.json"), encoding="utf-8") as f:
+            graph = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, ["graph.json does not parse: %s" % e]
+    return graph, graph_errors(graph, run_dir)
+
+
+def squeeze(text):
+    return " ".join(text.split())
+
+
+def criteria_bullets(text):
+    """The bullets of a spec's success criteria, each with its wrapped lines, whitespace squeezed."""
+    m = CRITERIA_RE.search(text)
+    bullets, cur = [], None
+    for ln in (m.group(1) if m else "").splitlines():
+        if BULLET_RE.match(ln):
+            cur = [ln]
+            bullets.append(cur)
+        elif not ln.strip() or ln.startswith("#"):
+            cur = None
+        elif cur is not None:
+            cur.append(ln)
+    return [squeeze(" ".join(b)) for b in bullets]
+
+
+def spec_sections(text):
+    """A spec's `## ` and `### ` sections in order: heading, 1-based start line, body lines, and
+    whether it belongs to the success criteria."""
+    found, cur, criteria = [], None, False
+    for i, ln in enumerate(text.splitlines(), 1):
+        if re.match(r"#{2,3} ", ln):
+            if ln.startswith("## "):
+                criteria = bool(CRITERIA_HEAD_RE.match(ln))
+            cur = {"heading": ln.strip(), "start": i, "body": [], "criteria": criteria}
+            found.append(cur)
+        elif cur is not None:
+            cur["body"].append(ln)
+    return found
+
+
+def seam_paths(text):
+    """The repo path of each `## Seams` line that names one."""
+    m = re.search(r"^## Seams[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    hits = (re.search(r"[\w.\-]+(?:[/\\][\w.\-]+)+", ln) for ln in (m.group(1) if m else "").splitlines())
+    return [h.group(0).rstrip(".") for h in hits if h]
+
+
+def spec_report(graph, run_dir, root="."):
+    """What a decompose made of its epic, read from the specs alone. `ratio`: the subtask specs'
+    bytes over the epic's. `shared`: the epic sections, criteria aside, that sit nearly whole (80%
+    of their long lines) in more than half of the subtask specs, largest first. `lost`: epic
+    criteria no subtask spec carries verbatim, wrapping aside. `seams_missing`: per subtask, the
+    `## Seams` paths the checkout at `root` does not have."""
+    def read(rel):
+        with open(os.path.join(run_dir, rel), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    epic = read("spec.md")
+    subs = {s["n"]: read(s["spec"]) for s in graph["subtasks"]}
+    epic_bytes = len(epic.encode("utf-8"))
+    sub_bytes = sum(len(t.encode("utf-8")) for t in subs.values())
+    have = [{ln.strip() for ln in t.splitlines()} for t in subs.values()]
+    shared = []
+    for sec in (x for x in spec_sections(epic) if not x["criteria"]):
+        long_lines = [ln.strip() for ln in sec["body"] if len(ln.strip()) >= SHARED_LINE_CHARS]
+        common = sum(1 for ln in long_lines if sum(ln in h for h in have) * 2 > len(have))
+        if long_lines and common >= 0.8 * len(long_lines):
+            shared.append({"heading": sec["heading"], "lines": "%d-%d" % (sec["start"], sec["start"] + len(sec["body"])),
+                           "bytes": len("\n".join(sec["body"]).encode("utf-8"))})
+    flat = [squeeze(t) for t in subs.values()]
+    missing = {str(n): gone for n, gone in ((n, [q for q in seam_paths(t) if not os.path.exists(os.path.join(root, q))])
+                                            for n, t in subs.items()) if gone}
+    return {"epic_bytes": epic_bytes, "subtask_bytes": sub_bytes, "ratio": round(sub_bytes / max(epic_bytes, 1), 2),
+            "shared": sorted(shared, key=lambda x: -x["bytes"]),
+            "lost": [c for c in dict.fromkeys(criteria_bullets(epic)) if not any(c in f for f in flat)],
+            "seams_missing": missing}
+
+
+def trim_prompt(report, run_dir, max_ratio):
+    """The one follow-up a decompose session gets when its specs came out too large."""
+    notes = []
+    if report["lost"]:
+        notes += ["These epic criteria are in no subtask spec word for word. Where you reworded or split one on purpose, "
+                  "leave it; give any you dropped to the subtask that owns it:", ""]
+        notes += [BULLET_RE.sub("- ", c, 1)[:TRIM_NOTE_CHARS] for c in report["lost"]] + [""]
+    if report["seams_missing"]:
+        notes += ["These `## Seams` paths do not exist in the checkout; correct or drop them:", ""]
+        notes += ["- subtask %s: %s" % (n, ", ".join(paths)) for n, paths in sorted(report["seams_missing"].items())] + [""]
+    shared = "\n".join("- `%s`: epic lines %s, %d KB" % (x["heading"], x["lines"], round(x["bytes"] / 1000))
+                       for x in report["shared"][:TRIM_SECTIONS]) or "- (no single section; the extracts are too wide throughout)"
+    return core.prompt_text("decompose-trim.md", run_dir=run_dir, ratio=report["ratio"], max_ratio=max_ratio, shared=shared,
+                            sub_kb=round(report["subtask_bytes"] / 1000), epic_kb=round(report["epic_bytes"] / 1000),
+                            notes="\n".join(notes + [""]) if notes else "")
 
 
 def plan_errors(plan, specs, known):
@@ -539,6 +644,10 @@ class Batch:
                       "slot's tree when the epic ends, from the `manual:` lines the subtasks return. Write each UI "
                       "behaviour no test can decide there, as a check a screenshot or a driven step can settle: name "
                       "the screen, the record and what must show.", ""]
+        if sub.get("epic"):
+            parts += ["## Epic spec", "",
+                      "`%s` is the epic this subtask was cut from; open a section of it only when this spec refers to "
+                      "something it does not define." % fwd(os.path.abspath(os.path.join(self.item_of(sub)["run_dir"], "spec.md"))), ""]
         deps = [s for s in self.subs if s["n"] in sub.get("deps", [])]
         lines = []
         for dep in deps:
@@ -814,7 +923,7 @@ class Batch:
         with open(os.path.join(item["run_dir"], "drive.md"), "w", encoding="utf-8") as f:
             f.write("# Drive on the epic's tree\n\nEvidence: `%s`\n\n%s\n" % (evidence, body))
         self.phase("epic-drive", "pass" if ok else "fail", started, run_dir=item["run_dir"], slot=slot["name"], artifact="drive.md",
-                   sessions=[{k: res.get(k) for k in ("role", "session_id", "subtype", "rounds", "peak_ctx", "cost_usd", "wall_s", "capped")}])
+                   sessions=[core.session_record(res)])
         counts = "%d shown, %d failed, %d left manual" % tuple(len(found[k]) for k in ("shown", "failed", "manual"))
         self.set(item, drive={"line": "%s; evidence in %s" % (counts if ok else "no report, see drive.md", evidence),
                               "failed": found["failed"]})
@@ -849,18 +958,22 @@ class Batch:
         prompt = core.prompt_text("decompose.md", spec=rd + "/spec.md", run_dir=rd)
         res = core.run_agent(self.cfg, rd, "decompose", prompt, cap=self.cfg["caps"]["decompose"], phase="decompose")
         errors = ["%s" % (res["result"] or res.get("subtype") or res["stderr"])[:300]]
-        graph = None
+        graph, report = None, None
         if os.path.exists(graph_path) and not (res["result"] or "").startswith("BLOCKED"):
+            graph, errors = load_graph(rd)
+        if not errors:
             try:
-                with open(graph_path, encoding="utf-8") as f:
-                    graph = json.load(f)
-                errors = graph_errors(graph, rd)
-            except ValueError as e:
-                errors = ["graph.json does not parse: %s" % e]
+                graph, report = self.check_specs(item, graph, res)
+            except (OSError, ValueError, KeyError) as e:
+                self.say("%s: the subtask specs were not measured: %s" % (item["id"], e))
         core.mf("phase-end", "--run-dir", rd, "--phase", "decompose", "--status", "fail" if errors else "pass", "--artifact", "graph.json")
         if errors:
             self.end_item(item, "failed", "decompose: %s" % "; ".join(errors))
             return False
+        if report:
+            m = wf_manifest.load(rd)
+            [p for p in m["phases"] if p["phase"] == "decompose"][-1]["spec_ratio"] = report["ratio"]
+            wf_manifest.save(rd, m)
         ordered = sorted(graph["subtasks"], key=lambda x: x["n"])
         with self.mu:
             base = max([s["n"] for s in self.subs] or [0])
@@ -874,6 +987,62 @@ class Batch:
             self.save()
         self.say("%s decomposed into %d subtasks" % (item["id"], len(ordered)))
         return True
+
+    def check_specs(self, item, graph, res):
+        """Measure the subtask specs against the epic and, when they are over the project's ratio, ask
+        the decompose session once to trim them. Returns the graph and the report that stand. The trim
+        is kept only when it finished, left a graph that runs and lost no criterion the first specs
+        carried; anything else puts the first specs back, since a half-done trim or a lost criterion
+        costs more than a fat spec. Never fails the epic: large specs cost tokens, not correctness."""
+        rd = item["run_dir"]
+        limits = self.cfg["epic"]["spec_check"]
+        report = spec_report(graph, rd)
+
+        def over(r):
+            return r["epic_bytes"] >= limits["min_epic_bytes"] and r["ratio"] > limits["max_ratio"]
+
+        def keep(r):
+            with open(os.path.join(rd, SPEC_CHECK), "w", encoding="utf-8") as f:
+                json.dump(r, f, indent=1, ensure_ascii=False)
+            return r
+        keep(report)
+        if not over(report) or not res.get("session_id") or not os.path.isdir(os.path.join(rd, "subtasks")):
+            return graph, report
+        aside = os.path.join(rd, "decompose-first")
+        shutil.rmtree(aside, ignore_errors=True)
+        shutil.copytree(os.path.join(rd, "subtasks"), os.path.join(aside, "subtasks"))
+        shutil.copy(os.path.join(rd, "graph.json"), aside)
+        self.say("%s: the subtask specs are x%s the epic, over x%s; asking the decompose to trim them"
+                 % (item["id"], report["ratio"], limits["max_ratio"]))
+        why = None
+        try:
+            again = core.run_agent(self.cfg, rd, "decompose", trim_prompt(report, rd, limits["max_ratio"]),
+                                   cap=self.cfg["caps"]["decompose"], resume=res["session_id"], phase="decompose")
+            trimmed, errors = load_graph(rd)
+            if again["capped"] or not (again["result"] or "").startswith("DECOMPOSED"):
+                why = "the trim did not finish"
+            elif errors:
+                why = "the trim left a graph that cannot run: %s" % "; ".join(errors)
+            else:
+                after = spec_report(trimmed, rd)
+                gone = set(after["lost"]) - set(report["lost"])
+                if gone:
+                    why = "the trim lost %d criteria" % len(gone)
+        except (OSError, ValueError, KeyError) as e:
+            why = "the trim could not be read: %s" % e
+        if why:
+            shutil.rmtree(os.path.join(rd, "subtasks"), ignore_errors=True)
+            shutil.move(os.path.join(aside, "subtasks"), os.path.join(rd, "subtasks"))
+            shutil.copy(os.path.join(aside, "graph.json"), rd)
+            report = dict(report, trim="restored: %s" % why)
+        else:
+            graph, report = trimmed, dict(after, trim="kept", first_ratio=report["ratio"])
+        shutil.rmtree(aside, ignore_errors=True)
+        keep(report)
+        if over(report):
+            self.say("%s: the subtask specs stay at x%s the epic (%s); see %s/%s"
+                     % (item["id"], report["ratio"], report["trim"], rd, SPEC_CHECK))
+        return graph, report
 
     def drives_at_end(self, item):
         return bool(item.get("kind") == "epic" and self.cfg["epic"]["drive"] and self.cfg["gate"]["drive"])
@@ -915,7 +1084,7 @@ class Batch:
                 return None
             dest = os.path.join(slot["path"], self.cfg["archive_dir"])
             done = json.loads(core._capture(wf_manifest.main, ["archive", "--run-dir", item["run_dir"], "--archive-dir", dest,
-                                                               "--keep", "graph.json", "drive.md"]))
+                                                               "--keep", "graph.json", "drive.md", SPEC_CHECK]))
             archived = fwd(os.path.relpath(done["archived"], slot["path"]))
             self.set(item, archived=archived)
         elif not self.cfg["archive_dir"]:
@@ -1289,7 +1458,7 @@ class Batch:
             if out(co, "rev-parse", "HEAD") != before and git(co, "reset", "-q", "--keep", before, check=False).returncode != 0:
                 self.halt("the merge agent moved %s to %s and `reset --keep` refuses to undo it" % (co, out(co, "rev-parse", "HEAD")[:8]))
         self.phase("merge-agent", "pass" if ok else "fail", started, slot=name, wave=self.b["wave"],
-                   sessions=[{k: res.get(k) for k in ("role", "session_id", "subtype", "rounds", "peak_ctx", "cost_usd", "wall_s", "capped")}])
+                   sessions=[core.session_record(res)])
         return ok, said
 
     def record_of(self, item):
@@ -1480,7 +1649,7 @@ class Batch:
                 errors = plan_errors(plan, rel, [i["id"] for i in self.items if i.get("spec")])
             except ValueError as e:
                 errors = ["plan.json does not parse: %s" % e]
-        self.phase("order", "fail" if errors else "pass", started, artifact=adir + "/plan.json")
+        self.phase("order", "fail" if errors else "pass", started, artifact=adir + "/plan.json", sessions=[core.session_record(res)])
         if errors:
             self.halt("the order agent's plan is unusable: %s" % "; ".join(errors))
             return None

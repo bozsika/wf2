@@ -48,7 +48,18 @@ overwrite.
     The runner decides what those select; the gate never runs the whole suite.
   - `gate.sweep` — the full regression sweep, run only by `wf2.py sweep`.
   - `test.build` / `test.run` — the build agent's inner loop (`wf2.py test`).
-  - `agents` — model and effort per worker role.
+  - `agents` — model, effort and `advisor` per worker role. `"advisor": false` takes the
+    advisor tool away from that role's sessions, and that is enforced; `true` leaves the
+    user's setting in force, and how often such a role calls it is the model's choice. The
+    defaults keep it for `plan`, `build`, `review` and `decompose` only. Flip rule for
+    `build`: when `/wf:metrics --since <the batch's day>` shows more than one build session in
+    five calling the advisor after its first edit, set `agents.build.advisor` to `false`. An advisor call
+    in a role that has it off means the switch stopped working: check it against a live
+    worker before trusting the setting again.
+  - `epic.spec_check` — `{min_epic_bytes, max_ratio}`: an epic at least that large whose
+    subtask specs total more than `max_ratio` times its own size has its decompose asked
+    once to trim them. `<run>/decompose-check.json` holds what was measured; set
+    `max_ratio` from what trimmed decomposes actually produce.
   - `ticket` — tracker commands the driver runs at close.
 
 - `.claude/kb/README.md` — copy verbatim:
