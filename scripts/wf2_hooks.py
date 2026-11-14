@@ -40,6 +40,9 @@ RAW_COMMANDS = [
     (re.compile(r"\bwf\.mjs\s+test(?![\w-])(?!.*--(?:no-build|print-filters)\b)"),
      "wf.mjs test without --no-build builds outside build.lock: use `wf2.py test` from your prompt"),
 ]
+BACKGROUND_REFUSED = ("no background tasks in a worker session: its notification arrives after your return and replaces it. "
+                      "Run this in the foreground with a timeout that covers it; `wf2.py test` waits for its own run and "
+                      "tells you to call `wf2.py test --wait` when it needs longer")
 GIT_REFUSED = ("the driver commits and moves this branch: leave your change in the tree and return. `git %s` is refused; "
                "reads, `git add` and restoring a path are not")
 # Verbs that never leave HEAD, the branches and the shared stash as the driver left them.
@@ -230,6 +233,8 @@ def refused_git(cmd):
 def denial(hook, env):
     """The reason to refuse this tool call, or None."""
     tool, ti, cwd = hook.get("tool_name"), hook.get("tool_input") or {}, hook.get("cwd")
+    if ti.get("run_in_background"):
+        return BACKGROUND_REFUSED
     if tool == "Read":
         fp = ti.get("file_path") or ""
         limit = ti.get("limit")
@@ -256,7 +261,7 @@ def denial(hook, env):
         fp = norm(os.path.relpath(ti.get("file_path") or "", cwd or ".")) if ti.get("file_path") else ""
         only = env.get("WF2_EDIT_ONLY")
         if only and not re.search(only, fp):
-            return "%s is out of bounds for the %s agent, which edits test projects only" % (fp, env.get("WF2_ROLE"))
+            return "%s is out of bounds for the %s agent: it may edit only paths matching %s" % (fp, env.get("WF2_ROLE"), only)
         deny_file = env.get("WF2_EDIT_DENY")
         if deny_file and os.path.exists(deny_file):
             with open(deny_file, encoding="utf-8") as f:
@@ -404,6 +409,11 @@ def selftest():
         assert not denial(call("Bash", command="node tools/workflow/wf.mjs test --print-filters"), env)
         assert not denial(call("Bash", command="python x/wf2.py build-host"), env)
         assert not denial(call("Bash", command="python x/wf2.py test --class X"), env)
+        assert not denial(call("Bash", command="python x/wf2.py test --wait"), env)
+        # No background task: its late notification would replace the session's return.
+        assert "no background tasks" in denial(call("Bash", command="python x/wf2.py test", run_in_background=True), env)
+        assert denial(call("Agent", prompt="look", run_in_background=True), env)
+        assert not denial(call("Agent", prompt="look", run_in_background=False), env)
         assert denial(call("Bash", command="cat %s" % long_file.replace("\\", "/")), env)
         assert not denial(call("Bash", command="cat %s" % short_file.replace("\\", "/")), env)
         assert denial(call("PowerShell", command="Get-Content %s" % long_file), env)

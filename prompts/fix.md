@@ -26,4 +26,5 @@ DONE
 <at most 5 lines: the cause, and what you changed>
 ```
 
-or `BLOCKED: <question>` on the first line.
+or `BLOCKED: <question>` on the first line. Nobody is waited for: a ruling comes back in this
+session, and you finish on it.

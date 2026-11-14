@@ -56,6 +56,29 @@ overwrite.
     five calling the advisor after its first edit, set `agents.build.advisor` to `false`. An advisor call
     in a role that has it off means the switch stopped working: check it against a live
     worker before trusting the setting again.
+  - `decide` — `{enabled, max_per_run, docs}`: a run waits for nobody. A question an agent
+    returns is ruled on by a decide agent (role `decide`, advisor on, one advisor call per
+    ruling) and the asking session goes on; each ruling is recorded in the run's
+    `decisions.md`. `docs` lists the project's standing rulings, read before every ruling:
+    put there what a person would otherwise be asked again and again (what may be granted,
+    which tests may change). `enabled: false` restores the stop that waits for the user.
+  - `gate.infra` — a regex for the output of a gate step that died of a limit or of its
+    environment (a watchdog kill, a refused connection). The gate is tried again
+    `gate.infra_retries` times over the whole run, with the gate lock given up in between
+    and the boot, drive and test commands that passed carried over; a death that stays ends
+    the run as capped instead of going to a fix agent, which could change nothing. Give the
+    pattern one group naming what the step died on (the test still running): a second death
+    on the same name is a hang in the diff, and that one does go to a fix agent, told which.
+  - `env` — environment for the commands the driver runs itself (the gate's steps, the
+    test runs), never for an agent session. A project raises a test limit here that only a
+    run no ten-minute shell call waits on can afford.
+  - `test.wait_s` — how long one `wf2.py test` call waits for its run (default 540, under
+    the agents' ten-minute shell limit). A longer run goes on by itself and `wf2.py test
+    --wait` picks it up; workers run nothing in the background.
+  - `batch` — `{auto_retries, retry_wait_s, yield}`: how often the driver resumes a stopped
+    unit by itself, and whether a spec that stays stopped gives its slot to a waiting one.
+  - `limit` — `{pattern, wait_s, retries}`: an agent that ends on the account's usage limit
+    is the same session again every `wait_s` until the limit lifts, instead of a stopped run.
   - `epic.sizing` — `{areas, max_areas, max_seams}`: how wide one subtask of an epic may
     be. `areas` maps each kind of work the project tells apart to what it covers, e.g.
     `{"data": "entities and their mapping", "logic": "rules and services", "screen": "views

@@ -28,7 +28,8 @@ after range.
   other class that covers your change. It builds under the shared lock, then runs them. Raw
   `dotnet build`/`dotnet test` are refused. Do not run the full suite: the driver runs the gate
   when you return, and a red gate comes back to a fix agent with its log. Batch independent
-  reads and edits into one message.
+  reads and edits into one message. Nothing runs in the background and nothing is polled: a
+  test run that needs longer than one call says so, and `--wait` picks it up.
 - **Each run costs a build and a fixture start.** A red run returns each failure's message and
   its source frames: act on that, and open the log only for what it leaves out. Fix every failure
   a run reports before the next run; never re-run to learn one more. A Smoke class is the gate's,
@@ -69,5 +70,11 @@ manual:
 ```
 
 Leave `gaps:` and `manual:` empty when there are none. A gap's reason is one of those three
-words, nothing else: "follow-up" and "later" are not reasons, so do that work instead. If you
-truly cannot proceed without a decision, return `BLOCKED: <question>` on the first line.
+words, nothing else: "follow-up" and "later" are not reasons, so do that work instead.
+
+Nobody is waited for in this run. A decision the spec leaves open is settled by a written rule
+when there is one (the spec, the brief's notes, its `## Rulings`): follow it and say so in the
+body. Only when none decides it, return `BLOCKED: <question>` on the first line, then the options
+you see and the one you would take. A ruling comes back in this session within minutes and you
+go on from it, so ask before you build on the open point, and put every open decision in that
+one question.

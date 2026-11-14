@@ -12,7 +12,7 @@ The checks, by subtask:
   one probe.
 {docs}
 - **One spec, one run.** Author `{out}/drive-spec.json` holding every probe, then run
-  `{capture}` in a foreground Bash call with a 600000 ms timeout. A second run is for repairing
+  `{capture}` in a foreground Bash call with a {timeout} ms timeout; nothing runs in the background. A second run is for repairing
   the spec, a third for nothing: a probe that still fails after the second is reported as it is.
 {host}
 - **Read each shot** before you call its check shown. A shot that does not show the screen, the

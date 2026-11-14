@@ -35,6 +35,9 @@ Check, in this order:
    attempted and could not produce. A missing screenshot is Critical only for a criterion nothing
    but rendering can decide (visual arrangement, styling) that nobody attempted to capture.
 5. **Failure modes** in the checklist and the KB docs the diff steps on.
+6. **Rulings.** A `## Rulings` section in the brief holds decisions made for this run in the
+   user's place. Each is settled: check that the code does what the ruling says, and report
+   neither the choice nor what it leaves undelivered.
 
 Severity is Critical or nothing. A criterion unmet, a criterion with no discriminating test, a real
 defect, a deferred gap that is not an evidence gap: Critical. Style, preferences, improvements

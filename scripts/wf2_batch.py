@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wf2 parallel work: `slot add`, `batch`, `batch add` and their resume.
+"""wf2 parallel work: `slot add`, `batch`, `batch add`, `batch retry` and their resume.
 
 A batch is a list of specs. An order agent says which spec is a task and which an epic, and which
 specs must land before another starts; a spec runs in the wave of its level in that graph, or the
@@ -18,6 +18,13 @@ the integration branch checked out): one `git merge` per slot branch, one merge 
 conflict and, failing that, the longest clean prefix by spec boundary lands and the rest is parked;
 one build of the merged tree when a merge commit made a tree no run built; then the tickets of what
 landed. Nothing runs tests on a merged tree: `wf2.py sweep` stays manual.
+
+A batch waits for nobody. A question an agent returns is ruled on by a decide agent and the asking
+session goes on (`wf2.decide`); every ruling is kept, per unit and in the batch's `decisions.md`. A
+run that stopped is resumed by the driver (`batch.auto_retries`), and `batch retry` asks a running
+driver to put stopped specs back to run. A spec that stays stopped keeps its slot only while no
+spec of the open wave waits for one: then it is shelved, what it built on a parked branch, what its
+run left on a rescue ref, and the slot works on.
 
 One driver per repo (`wf2-driver`); `slot-<slot>` covers each process working in a slot and
 `orchestrator` each working in the orchestrator checkout; a killed process's live child keeps its
@@ -81,9 +88,20 @@ class DirtySlot(SlotRefused):
         self.paths = paths
 
 
+GIT_BUSY = re.compile(r"unable to write new[_ ]index file|index\.lock|Unable to create '[^']*\.lock'|could not lock", re.I)
+GIT_BUSY_TRIES, GIT_BUSY_WAIT_S = 6, 2
+
+
 def git(cwd, *args, check=True, env=None):
-    r = subprocess.run(("git", "-c", "core.quotePath=false") + args, cwd=cwd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", env=env, **HIDDEN)
+    """One git call. A failure on a file another process holds for a moment (a scanner, an indexer,
+    an editor on the index) is tried again: it is the commonest reason a merge or a pick fails on
+    Windows, and nothing about the tree."""
+    for attempt in range(GIT_BUSY_TRIES):
+        r = subprocess.run(("git", "-c", "core.quotePath=false") + args, cwd=cwd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env, **HIDDEN)
+        if r.returncode == 0 or not GIT_BUSY.search(r.stderr or "") or attempt == GIT_BUSY_TRIES - 1:
+            break
+        time.sleep(GIT_BUSY_WAIT_S * (attempt + 1))
     if check and r.returncode != 0:
         raise GitError("git %s in %s: %s" % (" ".join(args[:3]), cwd, (r.stderr or r.stdout).strip()[-400:]))
     return r
@@ -149,7 +167,8 @@ def section_items(text, name, heading="## %s"):
         if ln.strip() == heading % name:
             inside = True
         elif inside and ln.startswith("- "):
-            items.append(ln.rstrip())
+            if ln[2:].strip().lower() not in ("", "none", "(none)"):
+                items.append(ln.rstrip())
         elif inside and ln.strip():
             break
     return items
@@ -727,6 +746,13 @@ class Batch:
             parts += ["## Epic spec", "",
                       "`%s` is the epic this subtask was cut from; open a section of it only when this spec refers to "
                       "something it does not define." % fwd(os.path.abspath(os.path.join(self.item_of(sub)["run_dir"], "spec.md"))), ""]
+        earlier = [(s, d) for s in self.units_of(self.item_of(sub)) if s is not sub for d in s.get("decisions") or []]
+        if earlier:
+            parts += ["## Rulings made earlier in this epic", "",
+                      "Decided in the user's place while other subtasks of this epic ran. Each stands here too: where "
+                      "the same question comes up, follow the ruling and do not ask it again.", ""]
+            parts += ["- %s (subtask %s). Ruling: %s Do: %s" % (d["question"].splitlines()[0][:300], s.get("local", s["n"]), d["choice"],
+                                                              d.get("instruction") or "") for s, d in earlier] + [""]
         deps = [s for s in self.subs if s["n"] in sub.get("deps", [])]
         lines = []
         for dep in deps:
@@ -745,6 +771,56 @@ class Batch:
             f.write("\n".join(parts))
         return fwd(path)
 
+    def keep_rulings(self, where, adir, rulings):
+        """Rulings a batch-level agent (decompose, merge) was given: on the batch's manifest and in
+        its decisions file."""
+        made = rulings.get("decisions") or []
+        if not made:
+            return
+        with self.mu:
+            self.b.setdefault("rulings", []).append({"where": where, "file": fwd(os.path.join(adir, core.DECISIONS)),
+                                                     "decisions": [core.decision_brief(d) for d in made]})
+            self.save()
+        self.write_decisions()
+
+    def unit_decisions(self, slot, sub):
+        """Copy what the unit's run decided to the batch: the lines on its manifest entry, the full
+        text beside the batch's manifest. The run dir of a stopped run and the record of a closed one
+        both carry it."""
+        for rel in (sub.get("record"), sub.get("run_dir")):
+            src = os.path.join(slot["path"], rel or "-", core.DECISIONS)
+            if not os.path.isfile(src):
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                made = wf_manifest.load(os.path.dirname(src)).get("decisions") or []
+                shutil.copyfile(src, os.path.join(self.run_dir, "decisions-%s.md" % sub["id"]))
+                self.set(sub, decisions=made)
+                self.write_decisions()
+            return
+
+    def write_decisions(self):
+        """`decisions.md` of the batch: every ruling made in the user's place, by unit, in full."""
+        with self.mu:
+            parts = ["# Decisions made without the user", "",
+                     "Each ruling was made by a decide agent (or the fixed fallback) so that no slot waits on a person. "
+                     "Read them, and reverse one by its `Switch back` line.", ""]
+            for r in self.b.get("rulings", []):
+                parts += ["# %s" % r["where"], ""]
+                with contextlib.suppress(OSError):
+                    with open(r["file"], encoding="utf-8") as f:
+                        parts += [f.read().split("\n", 1)[-1].strip(), ""]
+            for s in self.subs:
+                src = os.path.join(self.run_dir, "decisions-%s.md" % s.get("id"))
+                if s.get("decisions") and os.path.isfile(src):
+                    with open(src, encoding="utf-8") as f:
+                        parts += ["# %s" % self.label(s), "", f.read().split("\n", 1)[-1].strip(), ""]
+            if len(parts) > 4:
+                with open(os.path.join(self.run_dir, core.DECISIONS), "w", encoding="utf-8") as f:
+                    f.write("\n".join(parts))
+
+    def decision_count(self):
+        return sum(len(r["decisions"]) for r in self.b.get("rulings", [])) + sum(len(s.get("decisions") or []) for s in self.subs)
+
     def run_child(self, slot, sub, resume):
         if resume:
             argv = [sys.executable, WF2, "resume", sub["run_dir"], "--hold", slot_lock(slot)]
@@ -760,6 +836,8 @@ class Batch:
             prefix = self.item_of(sub).get("prefix")
             if sub.get("epic") and prefix:
                 argv += ["--prefix", prefix]
+            if sub.get("seed") and git(self.root, "rev-parse", "--verify", "-q", sub["seed"] + "^{commit}", check=False).returncode == 0:
+                argv += ["--seed", sub["seed"], "--seed-why", (sub.get("seed_why") or "it left no reason")[:300]]
         log = os.path.join(self.run_dir, "slot-%s.log" % sub["id"])
         with open(log, "a", encoding="utf-8") as f:
             p = subprocess.Popen(argv, cwd=slot["path"], stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -836,21 +914,24 @@ class Batch:
         """Record how the slot's run ended. True when it built; the caller decides about the lease.
         A stopped run that left nothing in the slot clears the unit's `slot`."""
         kind, detail = self.classify(slot, sub)
+        sub.pop("retry", None)
         if kind == "built":
             with self.mu:
                 sub.update(status="built", commit=detail, record=self.closed_record(slot, sub, detail), stop=None)
                 slot["head"] = detail
                 self.save()
+            self.unit_decisions(slot, sub)
             self.collect_lessons(slot)
             self.count_run_gate_wait(slot, sub)
             self.say("%s built %s" % (self.label(sub), detail[:8]))
             return True
         if kind in ("dirty", "foreign"):
-            self.set(sub, status="stopped", stop="the run ended with an unexplained tree (%s)" % detail)
+            self.set(sub, status="stopped", run_status=None, stop="the run ended with an unexplained tree (%s)" % detail)
             self.say("%s stopped: %s" % (self.label(sub), sub["stop"]))
             return False
         status = kind if kind in RUN_STOPPED else "crashed"
         self.set(sub, status="stopped", run_status=status, stop=self.stop_reason(sub))
+        self.unit_decisions(slot, sub)
         if kind == "absent" and not dirty_paths(slot["path"]):
             self.set(sub, slot=None)
         self.say("%s stopped (%s): %s" % (self.label(sub), status, sub["stop"]))
@@ -889,7 +970,7 @@ class Batch:
         kind, _ = self.classify(slot, sub)
         if kind in ("built", "dirty", "foreign"):
             return self.after_run(slot, sub)
-        if not self.retry:
+        if not (self.retry or sub.get("retry")):
             if status == "stopped":
                 return False
             if kind in RUN_STOPPED:
@@ -903,11 +984,32 @@ class Batch:
         return self.after_run(slot, sub)
 
     def run_unit(self, slot, sub):
+        """One unit to its commit. A run that stopped on something a second try can get past is
+        resumed by the driver, `batch.auto_retries` times, before the unit counts as stopped."""
         if sub["status"] in ("built", "landed", "closed"):
             return True
-        if sub["status"] == "pending":
-            return self.start_run(slot, sub)
-        return self.recover_sub(slot, sub)
+        built = self.start_run(slot, sub) if sub["status"] == "pending" else self.recover_sub(slot, sub)
+        tries = 0
+        while not built and tries < self.cfg["batch"]["auto_retries"] and self.retryable(slot, sub) and not self.b.get("halted"):
+            tries += 1
+            self.say("%s: the driver resumes it, try %d of %d" % (self.label(sub), tries, self.cfg["batch"]["auto_retries"]))
+            time.sleep(self.cfg["batch"]["retry_wait_s"])
+            self.set(sub, status="running", stop=None, auto_retries=sub.get("auto_retries", 0) + 1)
+            self.run_child(slot, sub, resume=True)
+            built = self.after_run(slot, sub)
+        return built
+
+    def retryable(self, slot, sub):
+        """Whether resuming the stopped run can end differently: it left a state to resume, and it
+        did not stop on something only a person or a spec change can lift (`Stop.retry`). A run
+        that died keeps no such verdict and is resumed."""
+        if sub["status"] != "stopped" or sub.get("run_status") not in ("capped", "crashed"):
+            return False
+        try:
+            st = core.load_state(os.path.join(slot["path"], sub.get("run_dir") or "-"))
+        except (OSError, ValueError):
+            return False
+        return (st.get("stop") or {}).get("retry", True)
 
     # ------------------------------------------------------------ a spec's turn in its slot
     def keeps_slot(self, item, slot):
@@ -929,13 +1031,15 @@ class Batch:
         """The slot's whole turn for one spec: its run (a task) or its subtasks in order, its drive and
         its record commit (an epic). The first subtask that does not build ends the epic's turn."""
         owner = "i%d" % item["k"]
-        keep = False
+        keep, here = False, True
         try:
             self.wait_slot(slot, item["id"])
             if item["kind"] == "task":
                 built = self.run_unit(slot, self.units_of(item)[0])
             else:
-                built = all(self.run_unit(slot, u) for u in self.topo_units(item)) and self.epic_tail(item, slot)
+                # An epic whose shelved work did not come back holds nothing in this slot.
+                here = self.restore(slot, item)
+                built = here and all(self.run_unit(slot, u) for u in self.topo_units(item)) and self.epic_tail(item, slot)
             if built:
                 head = out(slot["path"], "rev-parse", "HEAD")
                 with self.mu:
@@ -943,7 +1047,7 @@ class Batch:
                     self.save()
                 self.say("%s finished at %s in %s" % (item["id"], head[:8], slot["name"]))
             else:
-                keep = self.keeps_slot(item, slot)
+                keep = here and self.keeps_slot(item, slot)
                 if not keep:
                     self.leave_slot(item, slot)
         except SlotRefused as e:
@@ -966,6 +1070,145 @@ class Batch:
             with self.mu:
                 self.cascade()
 
+    # ------------------------------------------------------------ a stopped spec gives its slot up
+    def yield_slots(self):
+        """A slot held by a stopped spec goes to a spec that waits for one. Holding it is free while
+        nothing waits, and keeps the stopped run where a resume continues it; once a spec of the open
+        wave could run there, the stopped one is shelved instead. True when a slot came free."""
+        with self.mu:
+            if not self.cfg["batch"]["yield"] or self.b.get("wave_stage") != "running" or not self.queue():
+                return False
+            used = sum(1 for s in self.b["slots"] if s.get("lease") is not None and not self.pinned(s))
+            if used >= self.b["cap"] or any(s.get("lease") is None and not s.get("out") and self.on_wave(s) for s in self.b["slots"]):
+                return False
+            for slot in self.b["slots"]:
+                item = self.item_k(int(slot["lease"][1:])) if self.pinned(slot) and str(slot["lease"]).startswith("i") else None
+                if item and not slot.get("out") and not slot.get("unshelvable") and self.shelve(slot, item):
+                    return True
+            return False
+
+    def shelve(self, slot, item):
+        """Take a stopped spec out of its slot: the subtasks it built go to a parked branch, what its
+        stopped run left in the tree to a rescue ref, that run's dir aside, and the slot back to the
+        commit the spec started from. `--retry` (or `batch retry`) runs the spec again in any slot, an
+        epic on top of what it built. False, with the slot left as it is, when that cannot be done
+        safely; the slot is then not tried again."""
+        path, units = slot["path"], self.units_of(item)
+        # A spec dispatched by an older driver has no `slot_base`: its first unit started from the same commit.
+        order = self.topo_units(item) if item["kind"] == "epic" else units
+        base = item.get("slot_base") or next((u["base"] for u in order if u.get("base")), None)
+        try:
+            if not base or core.held(slot_lock(slot)):
+                raise GitError("it is not known where the spec started, or a process still works in the slot")
+            head = out(path, "rev-parse", "HEAD")
+            commits = lines_of(path, "rev-list", "%s..%s" % (base, head))
+            own = {u["commit"] for u in units if u["status"] == "built" and u.get("commit")} | set(item.get("restore_commits") or [])
+            if not contained(self.root, base, head) or set(commits) - own:
+                raise GitError("its history since %s is not the spec's own" % base[:8])
+            runs = [os.path.join(path, u["run_dir"]) for u in units
+                    if u["status"] not in ("built", "landed", "closed") and os.path.isdir(os.path.join(path, u.get("run_dir") or "-"))]
+            for rd in runs:
+                core.stop_test_run(rd)
+            ref = self.rescue(path, slot["name"], "the stopped %s" % item["id"]) if dirty_paths(path) else None
+            branch = free_branch(self.root, "parked/%s" % item["id"], head) if commits else None
+            moved = self.set_aside(runs)
+            try:
+                git(path, "reset", "-q", "--hard")
+                git(path, "clean", "-fdq", "-e", ".claude/wf/")
+                git(path, "checkout", "-q", "-B", slot["branch"], base)
+            except GitError:
+                for rd, to in moved:
+                    with contextlib.suppress(OSError):
+                        os.replace(to, rd)
+                raise
+        except GitError as e:
+            self.set(slot, unshelvable=str(e)[-200:])
+            self.say("slot %s stays with the stopped %s: %s" % (slot["name"], item["id"], e))
+            return False
+        aside = [fwd(to) for _, to in moved]
+        with self.mu:
+            for u in units:
+                if u["status"] == "built" and branch:
+                    u["status"] = "parked"
+                elif u["status"] in ("stopped", "running"):
+                    # A later start of it begins on the tree this run left, not on nothing.
+                    u.update(status="stopped", slot=None, base=None, seed=ref or u.get("seed"), seed_why=u.get("stop") or u.get("seed_why"))
+            item.update(slot=None, parked=branch or item.get("parked"),
+                        shelved={"slot": slot["name"], "rescue": ref, "runs": aside, "at": wf_manifest.now()})
+            slot["stack"] = [k for k in slot.get("stack", []) if k != item["k"]]
+            slot["head"] = base
+            self.cascade()
+        self.release(slot)
+        if not self.on_wave(slot):
+            self.align(slot, self.b["wave_base"])
+        kept = [x for x in ("its commits on %s" % branch if branch else None, "its tree at %s" % ref if ref else None,
+                            "its run at %s" % ", ".join(aside) if aside else None) if x]
+        self.say("%s is shelved and %s goes to waiting work (%s)" % (item["id"], slot["name"], "; ".join(kept) or "it left nothing"))
+        return True
+
+    def set_aside(self, runs):
+        """Rename each stopped run's dir so a later start of the unit finds none. [(dir, where it went)];
+        a dir a process still holds open does not move, and then none stays moved: the slot cannot be
+        cleared under a run that is not over."""
+        moved = []
+        for rd in runs:
+            to = "%s.shelved-%s" % (rd, time.strftime("%Y%m%d-%H%M%S"))
+            for attempt in range(25):
+                try:
+                    os.replace(rd, to)
+                    moved.append((rd, to))
+                    break
+                except OSError as e:
+                    if attempt == 24:
+                        for a, b in moved:
+                            with contextlib.suppress(OSError):
+                                os.replace(b, a)
+                        raise GitError("its run dir %s does not move, a process still holds it: %s" % (rd, e))
+                    time.sleep(0.2)
+        return moved
+
+    def restore(self, slot, item):
+        """A shelved epic's built subtasks back under the slot's HEAD before its next subtask runs: a
+        fast-forward when the slot has not moved on, else one merge of the parked branch. True when
+        the slot holds them; a merge that conflicts stops the epic, parked as it was."""
+        branch = item.get("parked")
+        built = [u for u in self.units_of(item) if u["status"] == "built" and u.get("commit")]
+        path = slot["path"]
+        if branch and item.get("stage") in ("units", "drive"):
+            r = git(self.root, "rev-parse", "--verify", "-q", "refs/heads/" + branch, check=False)
+            tip, head = r.stdout.strip(), self.check_slot(slot)
+            why = None
+            if r.returncode != 0:
+                why = "its parked branch %s is gone" % branch
+            elif contained(self.root, head, tip):
+                move_slot(slot, tip)
+            elif not contained(self.root, tip, head):
+                m = git(path, "merge", "--no-edit", "-m", "Merge %s: continue %s" % (branch, item["id"]), tip, check=False, env=commit_env())
+                if m.returncode != 0:
+                    git(path, "merge", "--abort", check=False)
+                    why = "what it built on %s does not merge onto %s; merge that branch by hand" % (branch, head[:8])
+            if why:
+                with self.mu:
+                    for u in built:
+                        u["status"] = "parked"
+                self.end_item(item, "stopped", why)
+                return False
+            with self.mu:
+                slot["head"] = out(path, "rev-parse", "HEAD")
+                if slot["head"] != tip:
+                    # The merge commit that joined them is the epic's own, should it be shelved again.
+                    item["restore_commits"] = (item.get("restore_commits") or []) + [slot["head"]]
+                item.update(parked=None, shelved=None)
+                self.save()
+            git(self.root, "branch", "-D", branch, check=False)
+            self.say("%s goes on in %s on top of what it built" % (item["id"], slot["name"]))
+        head = out(path, "rev-parse", "HEAD")
+        lost = [u for u in built if not contained(self.root, u["commit"], head)]
+        if lost:
+            self.end_item(item, "stopped", "slot %s does not hold the commit of %s" % (slot["name"], self.label(lost[0])))
+            return False
+        return True
+
     # ------------------------------------------------------------ an epic
     def epic_drive(self, item, slot):
         """One browser drive on the epic's tree in its slot, over the checks the subtasks left for it.
@@ -983,16 +1226,20 @@ class Batch:
         os.makedirs(adir, exist_ok=True)
         docs = "\n".join("- Read `%s` in full before you author the spec." % d for d in self.cfg["epic"]["drive_docs"])
         prompt = core.prompt_text("epic-drive.md", checks=checks, out=rel, capture=self.cfg["gate"]["drive"].format(run=rel),
-                                  docs=docs, host=core.host_build_note(self.cfg))
+                                  docs=docs, host=core.host_build_note(self.cfg), timeout=self.cfg["shell_max_s"] * 1000)
         started = wf_manifest.now()
         before = self.place(slot["path"])
         self.say("driving %s's tree in %s" % (item["id"], slot["name"]))
         with core.lock(slot_lock(slot)):
             res = core.run_agent(self.cfg, adir, "drive", prompt, cwd=slot["path"])
+            block = core.return_block(res["result"])
+            if block is None and res.get("session_id") and res["result"]:
+                again = core.run_agent(self.cfg, adir, "drive", core.RETURN_ASK, resume=res["session_id"], cwd=slot["path"])
+                block = core.return_block(again["result"])
             for cmd in self.cfg["gate"]["teardown"]:
                 wf_verify.run_cmd(cmd, os.path.join(adir, "teardown.log"), cwd=slot["path"])
-        text = "\n".join(ln for ln in (res["result"] or "").splitlines() if not ln.strip().startswith("```")).strip()
-        ok = text.startswith("DONE") and not res["capped"]
+        ok = block is not None and not res["capped"]
+        text = "\n".join(block).strip() if ok else (res["result"] or "").strip()
         if self.place(slot["path"]) != before or dirty_paths(slot["path"]):
             self.wipe(slot["path"], slot["name"])
             git(slot["path"], "checkout", "-q", "-B", slot["branch"], before[1])
@@ -1037,9 +1284,18 @@ class Batch:
         prompt = core.prompt_text("decompose.md", spec=rd + "/spec.md", run_dir=rd,
                                   sizing=sizing_text(self.cfg["epic"]["sizing"]))
         res = core.run_agent(self.cfg, rd, "decompose", prompt, cap=self.cfg["caps"]["decompose"], phase="decompose")
-        errors = ["%s" % (res["result"] or res.get("subtype") or res["stderr"])[:300]]
+        rulings, stop = {}, None
+        question = core.blocked_question(res["result"], "DECOMPOSED")
+        try:
+            while question is not None:
+                res = core.rule_on(self.cfg, rd, rulings, "decompose", "decompose", 1, res, question, cap=self.cfg["caps"]["decompose"])
+                question = core.blocked_question(res["result"], "DECOMPOSED")
+        except core.Stop as e:
+            stop = e.why
+        self.keep_rulings("decompose %s" % item["id"], rd, rulings)
+        errors = [stop or "%s" % (res["result"] or res.get("subtype") or res["stderr"])[:300]]
         graph, report = None, None
-        if os.path.exists(graph_path) and not (res["result"] or "").startswith("BLOCKED"):
+        if os.path.exists(graph_path) and not stop:
             graph, errors = load_graph(rd)
         if not errors:
             try:
@@ -1223,7 +1479,9 @@ class Batch:
             return False
         if item["kind"] == "task":
             return item["status"] == "pending"
-        return item["status"] == "active" and item.get("stage") == "units" and not item.get("slot")
+        # A shelved epic has no slot either, and takes none until a retry revives it.
+        return item["status"] == "active" and item.get("stage") in ("units", "drive") and not item.get("slot") \
+            and self.state(item) == "active"
 
     def queue(self):
         """The open wave's specs a free slot may take, best first: `--first` ones, then as planned."""
@@ -1249,7 +1507,7 @@ class Batch:
             with self.mu:
                 slot.update(lease="i%d" % item["k"], leased_at=time.time())
                 slot.setdefault("stack", []).append(item["k"])
-                item.update(status="active", slot=slot["name"], begun=item.get("begun") or wf_manifest.now())
+                item.update(status="active", slot=slot["name"], slot_base=slot.get("head"), begun=item.get("begun") or wf_manifest.now())
                 self.save()
             self.say("%s starts in %s (%s, wave %d)" % (item["id"], slot["name"], item["kind"], item["wave"]))
             self.spawn("i%d" % item["k"], self.item_job, slot, item)
@@ -1541,9 +1799,17 @@ class Batch:
         prompt = core.prompt_text("merge.md", situation=situation, run_diff=fwd(run_diff), other_diff=fwd(other_diff), record=records)
         started = wf_manifest.now()
         place = (self.place(co), merge_head(co))
+        rulings, cap = {}, self.cfg["caps"]["merge"]
         with core.lock(ORCH_LOCK):
-            res = core.run_agent(self.cfg, adir, "merge", prompt, cap=self.cfg["caps"]["merge"], cwd=co)
-        ret = core.parse_return(res["result"])
+            res = core.run_agent(self.cfg, adir, "merge", prompt, cap=cap, cwd=co)
+            ret = core.settle_return(self.cfg, adir, "merge", res, cwd=co)
+            try:
+                while ret["status"] == "BLOCKED" and not res["capped"]:
+                    res = core.rule_on(self.cfg, adir, rulings, "merge", None, 1, res, ret["question"], cap=cap, cwd=co)
+                    ret = core.settle_return(self.cfg, adir, "merge", res, cwd=co)
+            except core.Stop as e:
+                ret = dict(ret, status=None, question=e.why)
+        self.keep_rulings("merge of %s, wave %d" % (name, self.b["wave"]), adir, rulings)
         ok = ret["status"] == "DONE" and not res["capped"]
         said = ret["question"] or " ".join(ret["summary"])[:300] or res["stderr"][:200]
         if (self.place(co), merge_head(co)) != place:
@@ -1686,8 +1952,20 @@ class Batch:
         return sorted(glob.glob(os.path.join(self.run_dir, "inbox", "*.json")))
 
     def take_inbox(self):
-        if self.inbox() and "order" not in self.jobs and not self.b.get("halted"):
-            self.spawn("order", self.order_job, self.inbox()[0])
+        """The oldest request: a retry is taken on the spot, a spec list goes to the order job."""
+        for path in self.inbox():
+            if "order" in self.jobs or self.b.get("halted"):
+                return
+            req = {}
+            with contextlib.suppress(OSError, ValueError):
+                with open(path, encoding="utf-8") as f:
+                    req = json.load(f)
+            if "retry" not in req:
+                self.spawn("order", self.order_job, path)
+                return
+            if not self.retry_now(req["retry"]):
+                return
+            os.remove(path)
 
     def order_job(self, path):
         with open(path, encoding="utf-8") as f:
@@ -1875,33 +2153,11 @@ class Batch:
                 slot = self.slot_named(item["slot"]) if item.get("slot") else None
                 leased = bool(slot and slot.get("lease") == "i%d" % item["k"])
                 units = self.units_of(item)
-                if self.retry and item["status"] == "failed" and not item.get("spec"):
-                    # Its spec was never written: the token goes through intake again.
-                    self.items.remove(item)
-                    write_inbox(self.run_dir, {"specs": [item["token"]], "first": item.get("first")})
+                if self.retry and not self.revive(item):
                     continue
-                if self.retry and item["status"] in ("failed", "skipped"):
-                    item.update(status="pending", stop=None)
-                    if item["kind"] == "epic" and item.get("stage") == "decompose" and not os.path.exists(item["run_dir"]):
-                        self.setup_epic(item)
-                if self.retry and item["status"] == "stopped":
-                    item.update(status="active", stop=None)
-                if self.retry and any(u["status"] == "parked" for u in units):
-                    r = git(self.root, "rev-parse", "--verify", "-q", "refs/heads/%s" % item.get("parked"), check=False)
-                    if r.returncode == 0:
-                        item["tip"] = r.stdout.strip()
-                    for u in units:
-                        if u["status"] == "parked":
-                            u["status"] = "built"
-                    item["stop"] = None
                 for u in units:
-                    if u["status"] == "running" and not leased:
+                    if u["status"] == "running" and not leased and not u.get("retry"):
                         u.update(status="pending", base=None, slot=None)
-                    elif u["status"] == "stopped" and not leased and self.retry:
-                        u.update(status="pending", base=None, slot=None, stop=None)
-                    elif u["status"] == "stopped" and self.retry:
-                        # Its job resumes it in the slot it kept; meanwhile it is no reason to skip a dependent.
-                        u.update(status="running", stop=None)
                 if not leased and item["status"] == "active" and self.state(item) in ("active", "pending"):
                     if slot:
                         self.leave_slot(item, slot)
@@ -1926,6 +2182,72 @@ class Batch:
         for job in later:
             self.spawn(*job)
 
+    def revive(self, item):
+        """Put back to run what stopped, parked, failed or was skipped of one spec. False when the
+        spec left the batch instead: its spec file was never written, so its token goes through
+        intake again."""
+        slot = self.slot_named(item["slot"]) if item.get("slot") else None
+        leased = bool(slot and slot.get("lease") == "i%d" % item["k"])
+        units = self.units_of(item)
+        if item["status"] == "failed" and not item.get("spec"):
+            self.items.remove(item)
+            write_inbox(self.run_dir, {"specs": [item["token"]], "first": item.get("first")})
+            return False
+        if item["status"] in ("failed", "skipped"):
+            item.update(status="pending", stop=None)
+            if item["kind"] == "epic" and item.get("stage") == "decompose" and not os.path.exists(item["run_dir"]):
+                self.setup_epic(item)
+        if item["status"] == "stopped":
+            item.update(status="active", stop=None)
+        if any(u["status"] == "parked" for u in units):
+            r = git(self.root, "rev-parse", "--verify", "-q", "refs/heads/%s" % item.get("parked"), check=False)
+            if r.returncode == 0:
+                item["tip"] = r.stdout.strip()
+            for u in units:
+                if u["status"] == "parked":
+                    u["status"] = "built"
+            item["stop"] = None
+        for u in units:
+            if u["status"] == "stopped" and not leased:
+                u.update(status="pending", base=None, slot=None, stop=None)
+            elif u["status"] == "stopped":
+                # Its job resumes it in the slot it kept; meanwhile it is no reason to skip a dependent.
+                u.update(status="running", stop=None, retry=True)
+        if slot:
+            slot.pop("unshelvable", None)
+        return True
+
+    def retry_now(self, ids):
+        """`batch retry` on a running driver: the named specs, or every one that is stopped, parked,
+        failed or skipped, go back to run without the driver being restarted. One that holds its slot
+        resumes there; the others take the next free slot. False, with nothing done, while the job
+        of one of them is still ending: the request is taken on a later pass."""
+        with self.mu:
+            hit = [i for i in list(self.items) if self.state(i) in ("dead", "skipped")
+                   and (not ids or i["id"] in ids or i.get("token") in ids)]
+            if any("i%d" % i["k"] in self.jobs for i in hit):
+                return False
+            for item in hit:
+                slot = self.slot_named(item["slot"]) if item.get("slot") else None
+                leased = bool(slot and slot.get("lease") == "i%d" % item["k"])
+                if not self.revive(item):
+                    continue
+                self.say("%s is retried%s" % (item["id"], " in %s" % slot["name"] if leased else ""))
+                if leased:
+                    slot["leased_at"] = time.time()
+                    self.spawn("i%d" % item["k"], self.item_job, slot, item)
+                elif item["status"] == "active":
+                    if slot:
+                        self.leave_slot(item, slot)
+                    if item["kind"] == "task":
+                        item["status"] = "pending"
+            if hit:
+                self.assign_waves()
+                self.cascade()
+            self.save()
+        self.wake.set()
+        return True
+
     # ------------------------------------------------------------ the loop
     def loop(self):
         """Run the open wave, close it, open the next, until nothing runs and nothing more can start.
@@ -1941,6 +2263,9 @@ class Batch:
                     if stage == "running":
                         self.start_decomposes()
                         self.dispatch()
+                        if self.yield_slots():
+                            # Before the wave is judged: the freed slot has a spec to take.
+                            self.dispatch()
                         if self.wave_done():
                             self.b["wave_stage"] = stage = "merging"
                             self.save()
@@ -1991,6 +2316,10 @@ class Batch:
                     print("  Slot: %s" % item["slot"])
                 if item.get("parked"):
                     print("  Parked: branch %s, ticket untouched" % item["parked"])
+                if item.get("shelved"):
+                    sh = item["shelved"]
+                    print("  Shelved out of %s for waiting work: tree at %s, run at %s" % (
+                        sh["slot"], sh.get("rescue") or "(it was clean)", ", ".join(sh.get("runs") or []) or "(none)"))
                 if item.get("record"):
                     print("  Record: %s" % item["record"])
                 if item.get("tracker"):
@@ -2003,6 +2332,17 @@ class Batch:
                     print("  " + self.unit_line(s))
         for path in self.inbox():
             print("Waiting to join: %s" % fwd(os.path.relpath(path, self.root)))
+        if self.decision_count():
+            self.write_decisions()
+            print("Decisions made without the user: %d, in full in %s" % (
+                self.decision_count(), fwd(os.path.relpath(os.path.join(self.run_dir, core.DECISIONS), self.root))))
+            for r in self.b.get("rulings", []):
+                for d in r["decisions"]:
+                    print("  %s: %s -> %s (%s)" % (r["where"], d["question"].splitlines()[0][:200], d["choice"], core.ruling_tag(d)))
+            for s in self.subs:
+                for d in s.get("decisions") or []:
+                    print("  %s (%s): %s -> %s (%s)" % (self.label(s), d["phase"], d["question"].splitlines()[0][:200], d["choice"],
+                                                       core.ruling_tag(d)))
         print("Slots (driver ran %ss): %s" % (b.get("wall_s", 0), ", ".join("%s busy %ss, idle %ss, %ss own gate wait%s" % (
             s["name"], s.get("busy_s", 0), max(0, b.get("wall_s", 0) - s.get("busy_s", 0)), s.get("run_gate_wait_s", 0),
             ", out: %s" % s["out"] if s.get("out") else "") for s in b["slots"])))
@@ -2153,6 +2493,8 @@ def cmd_batch(cfg, a):
     root = repo_root()
     if a.specs[0] == "add":
         return cmd_batch_add(cfg, a, root)
+    if a.specs[0] == "retry":
+        return cmd_batch_retry(cfg, a, root)
     if core.held(DRIVER_LOCK):
         print("Outcome: not run. A wf2 driver is already running in this repo; add specs to its batch with "
               "`wf2.py batch add`.")
@@ -2200,6 +2542,30 @@ def cmd_batch_add(cfg, a, root):
         return 0
     print("Added to %s; no driver runs, so this one drives the batch." % rel)
     return drive_batch(cfg, run_dir, root)
+
+
+def latest_batch(root, to):
+    runs = os.path.join(root, ".claude/wf/runs")
+    batches = sorted(d for d in os.listdir(runs) if d.startswith("batch-")) if os.path.isdir(runs) else []
+    target = to or (batches[-1] if batches else None)
+    if not target:
+        return None
+    return fwd(os.path.abspath(target if os.path.isdir(target) else os.path.join(runs, target)))
+
+
+def cmd_batch_retry(cfg, a, root):
+    """Put the batch's stopped, parked, failed and skipped specs back to run, all or the named ones.
+    A running driver takes the request as it is; with none running this is `resume --retry`."""
+    run_dir = latest_batch(root, a.to)
+    if not run_dir:
+        raise SystemExit("wf2 batch retry: no batch to retry")
+    rel = fwd(os.path.relpath(run_dir, root))
+    if core.held(DRIVER_LOCK):
+        write_inbox(run_dir, {"retry": a.specs[1:]})
+        print("Asked the running driver of %s to retry %s." % (rel, ", ".join(a.specs[1:]) or "what stopped"))
+        return 0
+    print("No driver runs; resuming %s with --retry." % rel)
+    return drive_batch(cfg, run_dir, root, retry=True)
 
 
 def cmd_resume(cfg, a):
@@ -2322,8 +2688,10 @@ def cmd_slot(cfg, a):
 
 
 def add_parsers(sub):
-    p = sub.add_parser("batch", help="wf2.py batch <specs...> | wf2.py batch add <specs...> [--first] [--to <batch>]")
-    p.add_argument("specs", nargs="+", help="ticket ids or spec paths; `add` first joins them to a batch")
+    p = sub.add_parser("batch", help="wf2.py batch <specs...> | wf2.py batch add <specs...> [--first] [--to <batch>] | "
+                                     "wf2.py batch retry [<spec-id>...] [--to <batch>]")
+    p.add_argument("specs", nargs="+", help="ticket ids or spec paths; `add` first joins them to a batch, `retry` first puts "
+                                            "the batch's stopped specs (all, or those named) back to run")
     p.add_argument("--slots", type=int, help="how many slots run at once (default wf2.slots.default)")
     p.add_argument("--kind", choices=["task", "epic"], help="every spec is this kind; no order agent runs")
     p.add_argument("--first", action="store_true", help="add: ahead of every spec still waiting")

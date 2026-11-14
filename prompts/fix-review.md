@@ -10,6 +10,7 @@ Changed files so far:
 
 - Confirm each claim against the code first. A claim that is wrong in a way you can show goes in
   your return, with the evidence, and you leave that code alone; the re-review decides.
+- A ruling under the brief's `## Rulings` settles the finding it names: do what it says, no more.
 - A gap the spec asks for is work to do now, not to explain.
 - A finding that asks for a screenshot gets two capture runs. When the second fails, stop: say in
   your return which shot could not be produced and what a human should look at. The re-review
@@ -31,4 +32,5 @@ DONE
 <at most 5 lines: per finding, what you changed, or why the claim does not hold>
 ```
 
-or `BLOCKED: <question>` on the first line.
+or `BLOCKED: <question>` on the first line. Nobody is waited for: a ruling comes back in this
+session, and you finish on it.

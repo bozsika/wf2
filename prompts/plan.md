@@ -21,4 +21,7 @@ when it opens the seam:
 A criterion quantified over surfaces ("every X", "minden ilyen") is scoped by a code sweep, not by
 the spec's own list: enumerate the candidates and say in or out.
 
-Return `PLANNED`, or `BLOCKED: <question>` on the first line.
+Return `PLANNED`, or `BLOCKED: <question>` on the first line. Nobody is waited for: a question
+gets a ruling in this session within minutes, and you finish the plan on it. So ask only what no
+written rule decides (the spec, the brief's notes, its `## Rulings`), put every open decision in
+the one question, and add the options you see and the one you would take.

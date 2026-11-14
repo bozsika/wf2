@@ -1,6 +1,6 @@
 ---
 description: Run specs (tasks and epics) in parallel slots, ordered into waves by their dependencies; or add specs to the running batch
-argument-hint: <ticket-or-spec>... [--slots N] [--kind task|epic] [--tier simple|task|large] [--no-review] [--no-ticket] | add <ticket-or-spec>... [--first]
+argument-hint: <ticket-or-spec>... [--slots N] [--kind task|epic] [--tier simple|task|large] [--no-review] [--no-ticket] | add <ticket-or-spec>... [--first] | retry [<spec-id>...]
 ---
 
 Run this as ONE Bash call with `run_in_background: true`; it takes hours and the driver needs
@@ -33,7 +33,22 @@ One driver runs per repo. While it runs, `batch add <specs> [--first]` joins mor
 (`--first`: ahead of the specs still waiting); this call then returns at once and needs no
 background. With no driver running, `batch add` adds to the latest batch and drives it.
 
+The batch waits for nobody. A question an agent returns (`BLOCKED: ...`) goes to a decide agent,
+which rules in the user's place after one advisor call, and the asking session goes on with the
+ruling. Every ruling is kept with its question, options, choice, reason and how to reverse it:
+in the unit's record (`decisions.md`, a section of its summary) and, for the whole batch, in
+`<batch dir>/decisions.md`; the report lists them under "Decisions made without the user".
+`wf2.decide.enabled: false` brings back the stop that waits for the user.
+
+A run that stops on something a second try gets past is resumed by the driver itself
+(`wf2.batch.auto_retries`). A spec that stays stopped keeps its slot only while nothing waits
+for one: with a spec of the open wave waiting, the stopped one is shelved (an epic's built
+subtasks on `parked/<spec>`, the stopped run's tree on a `refs/wf2/rescue/` ref, its run dir
+renamed aside) and the slot takes the waiting spec. `batch retry [<spec-id>...]` puts stopped,
+parked, failed and skipped specs back to run, all or the named ones, on the running driver
+without a restart; with no driver running it is `resume --retry`.
+
 Tell the user it is running, then stop. When the notification arrives, relay the driver's report as
 it stands: per wave its specs and outcome, per spec landed, parked, stopped or skipped, per unit
-the same, the slots' busy time, why the batch halted if it did, and the resume command it prints. Do not fix or merge
-anything yourself unless asked.
+the same, the slots' busy time, the decisions made without the user, why the batch halted if it did, and the
+resume command it prints. Do not fix or merge anything yourself unless asked.

@@ -62,7 +62,7 @@ out = {"session_id": "s-%s-%s-%d" % (run, role, step), "subtype": action.get("su
 if "result" in action:
     out["result"] = action["result"]
 print(json.dumps(out))
-sys.exit(1 if out["subtype"] != "success" else 0)
+sys.exit(action.get("exit", 1 if out["subtype"] != "success" else 0))
 '''
 
 GATE = r'''#!/bin/sh
@@ -138,6 +138,7 @@ class Repo:
                      "by_path": [{"globs": ["Hosts/**"], "commands": ['sh "%s/smoke.sh"' % td_fwd]}]},
             "ticket": {"transition": ('echo "ticket {id} $(git rev-parse main)" >> "%s"' % self.events) if ticket else None,
                        "comment_instruction": "comment"},
+            "batch": {"auto_retries": 0, "retry_wait_s": 0, "yield": False},
             "slots": {"defs": [{"path": p, "branch": "wt/%s" % os.path.basename(p)} for p in self.slot_paths],
                       "seed": {"copy": ["fixtures/deep", ".claude/wf/test-durations.json"],
                                "files": {".smoke-env.json": {"url": "http://localhost:{port}/", "connectionString": "Database={database};"}},
@@ -1749,8 +1750,10 @@ def test_parked_kept(td):
     assert r.returncode == 0, r.stdout + r.stderr
     assert repo.git("show", "main:shared.txt").splitlines() == ["one", "A", "B by hand", "three"] and repo.has("human.txt")
     assert repo.log().count("[HER-2] Change b") == 1, repo.log()
-    assert repo.prompt("merge-slot-b-w1.merge").count("=====") == 1 and "merge-parked_slot-b-w1-2-w2.merge" not in os.listdir(
+    # Wave 1's merge agent ran twice: its question, then the fallback ruling it could not merge on either.
+    assert repo.prompt("merge-slot-b-w1.merge").count("=====") == 2 and "merge-parked_slot-b-w1-2-w2.merge" not in os.listdir(
         os.path.join(repo.td, "prompts")), "the human's fix needs no agent"
+    assert "narrowest option" in repo.prompt("merge-slot-b-w1.merge") and "A or B" in repo.prompt("merge-slot-b-w1.decide")
     assert "parked/slot-b-w1-2" not in repo.git("branch", "--list", "parked/*") and repo.git("rev-parse", "parked/slot-b-w1") == older
     ticket_after_land(repo, repo.item(repo.manifest(), "HER-2"), "HER-2")
 
@@ -1998,7 +2001,134 @@ def test_dirty_exempt(td):
         batch.exempt_dirt(core.DEFAULTS)
 
 
+RULING = ("RULING\nquestion: which?\noptions:\n- (a) wide\n- (b) narrow\nchoice: (b) narrow\nreason: the spec allows it\n"
+          "switch: widen it\ngaps:\n- the wide part\ninstruction: Build the narrow one.\n")
+# A build that hits its ceiling with half a file written, then gives its account when asked.
+CAPPED = [{"write": {"half.txt": "half\n"}, "subtype": "error_max_turns"}, {"result": "DONE\nsubject: Half\nA.\n"}]
+
+
+def test_auto_retry(td):
+    """A run that stopped on something a second try gets past is resumed by the driver itself: the
+    batch ends done, and nobody had to resume it."""
+    script = {"HER-1": {"build": [{"result": "noise"}, {"result": "noise"}, build({"a.txt": "a\n"}, "Add a")]}}
+    repo = Repo(td, "autoretry", script, slots=1, cfg={"batch": {"auto_retries": 1}})
+    repo.spec("HER-1")
+    r = repo.driver("batch", "--kind", "task", "HER-1", "--slots", "1", "--tier", "simple")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.has("a.txt") and repo.tickets() == ["HER-1"] and "the driver resumes it, try 1 of 1" in r.stdout, r.stdout
+    assert repo.sub(repo.manifest(), "HER-1")["auto_retries"] == 1
+
+
+def test_yield_task(td):
+    """A stopped task holds its slot only while nothing waits for one. With a spec waiting it is
+    shelved, its tree on a rescue ref and its run dir aside, the waiting spec runs in the slot, and
+    `--retry` starts the shelved task again as a new run, on the tree its stopped run left."""
+    script = {"HER-1": {"build": CAPPED}, "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]}}
+    repo = Repo(td, "yieldtask", script, slots=1, cfg={"batch": {"yield": True}})
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    r = repo.driver("batch", "--kind", "task", "HER-1", "HER-2", "--slots", "1", "--tier", "simple")
+    assert r.returncode == 2, r.stdout + r.stderr
+    m = repo.manifest()
+    item = repo.item(m, "HER-1")
+    assert repo.has("b.txt") and repo.tickets() == ["HER-2"] and "HER-1 is shelved" in r.stdout, r.stdout
+    assert m["batch"]["slots"][0]["lease"] is None and item["slot"] is None and repo.sub(m, "HER-1")["status"] == "stopped"
+    assert not os.path.exists(os.path.join(repo.slot_paths[0], "half.txt")), "the stopped run's tree stayed in the slot"
+    assert repo.git("show", "%s:half.txt" % item["shelved"]["rescue"]) == "half", "the stopped run's tree was not kept"
+    assert os.path.isdir(item["shelved"]["runs"][0]) and not os.path.isdir(os.path.join(repo.slot_paths[0], ".claude/wf/runs/HER-1"))
+    # The new run's agent writes nothing: what lands is the file the stopped run left, and the brief says where it came from.
+    repo.write_script({"HER-1": {"build": [{"result": done("Finish half")}]}})
+    r = repo.driver("resume", repo.batch_dir(), "--retry")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert repo.git("show", "main:half.txt") == "half" and sorted(repo.tickets()) == ["HER-1", "HER-2"]
+    brief = repo.git("show", "main:archive/HER-1/brief.md")
+    assert "## Earlier attempt" in brief and "Its diff is in this tree" in brief and "hit its budget" in brief, brief[-600:]
+
+
+def test_yield_epic(td):
+    """An epic that stops after a built subtask gives its slot to a spec that joins while the other
+    slot is busy: what it built waits on a parked branch and lands nowhere, and `--retry` goes on
+    from there in the next wave, in a slot that has moved on."""
+    plan = {"specs": [{"spec": ".claude/wf/specs/HER-1.md", "kind": "task", "after": []}, {"spec": "epic.md", "kind": "epic", "after": []}]}
+    script = dict(orders(plan), **{
+        "HER-1": {"build": [build({"a.txt": "a\n"}, "Add a", wait=["go"])]},
+        "HER-3": {"build": [build({"c.txt": "c\n"}, "Add c", mark="go")]},
+        "HER-9": {"decompose": [{"write": chain_graph(3), "result": "DECOMPOSED"}]},
+        "HER-9-s1": {"build": [build({"f1.txt": "1\n"}, "Add part 1")]},
+        "HER-9-s2": {"build": [{"write": {"f2.txt": "half\n"}, "subtype": "error_max_turns"}, {"result": "DONE\nsubject: Half\nA.\n"}]},
+        "HER-9-s3": {"build": [build({"f3.txt": "3\n"}, "Add part 3")]}})
+    repo = Repo(td, "yieldepic", script, slots=2, cfg={"batch": {"yield": True}})
+    repo.spec("HER-1")
+    repo.spec("HER-3")
+    write_epic_spec(repo)
+    driver = repo.spawn("batch", "HER-1", "epic.md", "--slots", "2", "--tier", "simple")
+    wait_for(lambda: repo.sub(repo.manifest(), "HER-9-s2")["status"] == "stopped", "the epic stopped at subtask 2")
+    r = repo.driver("batch", "add", "HER-3", "--kind", "task")
+    assert r.returncode == 0, r.stdout + r.stderr
+    output = driver.communicate(timeout=240)[0]
+    driver.stdout.close()
+    assert driver.returncode == 2 and "HER-9 is shelved" in output, output
+    m = repo.manifest()
+    epic = repo.item(m, "HER-9")
+    assert sorted(repo.tickets()) == ["HER-1", "HER-3"] and all(s["lease"] is None for s in m["batch"]["slots"]), m["batch"]["slots"]
+    assert epic["parked"] == "parked/HER-9" and epic["slot"] is None and repo.sub(m, "HER-9-s1")["status"] == "parked"
+    assert repo.has("f1.txt", "parked/HER-9") and not repo.has("f1.txt"), "a half-done epic landed"
+    assert repo.git("show", "%s:f2.txt" % epic["shelved"]["rescue"]) == "half"
+    script["HER-9-s2"] = {"build": [build({"f2.txt": "2\n"}, "Add part 2")]}
+    repo.write_script(script)
+    r = repo.driver("resume", repo.batch_dir(), "--retry")
+    assert r.returncode == 0 and "HER-9 goes on in" in r.stdout, r.stdout + r.stderr
+    assert all(repo.has("f%d.txt" % n) for n in (1, 2, 3)) and sorted(repo.tickets()) == ["HER-1", "HER-3", "HER-9"]
+    assert repo.git("branch", "--list", "parked/*") == "", "the parked branch outlived the epic"
+    assert repo.git("show", "main:f2.txt") == "2"
+
+
+def test_live_retry(td):
+    """`batch retry` reaches the running driver: a stopped run resumes in the slot it kept, and the
+    driver and the other slot's run go on untouched."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a", wait=["go"])]},
+              "HER-2": {"build": CAPPED + [build({"half.txt": "whole\n"}, "Finish half")]}}
+    repo = Repo(td, "liveretry", script, slots=2)
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    driver = repo.spawn("batch", "--kind", "task", "HER-1", "HER-2", "--slots", "2", "--tier", "simple")
+    wait_for(lambda: repo.sub(repo.manifest(), "HER-2")["status"] == "stopped", "HER-2 stopped")
+    r = repo.driver("batch", "retry", "HER-2")
+    assert r.returncode == 0 and "Asked the running driver" in r.stdout, r.stdout + r.stderr
+    wait_for(lambda: repo.sub(repo.manifest(), "HER-2")["status"] == "built", "HER-2 resumed and built")
+    repo.touch("go")
+    output = driver.communicate(timeout=240)[0]
+    driver.stdout.close()
+    assert driver.returncode == 0 and "HER-2 is retried in slot-b" in output, output
+    assert repo.git("show", "main:half.txt") == "whole" and sorted(repo.tickets()) == ["HER-1", "HER-2"]
+    r = repo.driver("batch", "retry")
+    assert "No driver runs" in r.stdout and r.returncode == 0, r.stdout + r.stderr
+
+
+def test_decisions(td):
+    """A question asked inside a batch is ruled on and the unit goes on. The batch reports the
+    ruling and keeps it in one file, the unit's record carries it to the integration branch, and the
+    epic's next subtask is told of it."""
+    script = {"HER-9": {"decompose": [{"write": chain_graph(2), "result": "DECOMPOSED"}]},
+              "HER-9-s1": {"build": [{"result": "BLOCKED: wide or narrow?"}, build({"f1.txt": "1\n"}, "Add part 1")],
+                           "decide": [{"result": RULING}]},
+              "HER-9-s2": {"build": [build({"f2.txt": "2\n"}, "Add part 2")]}}
+    repo = Repo(td, "decisions", script, slots=1)
+    write_epic_spec(repo)
+    r = repo.driver("batch", "--kind", "epic", "epic.md", "--slots", "1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Decisions made without the user: 1" in r.stdout and "wide or narrow? -> (b) narrow" in r.stdout, r.stdout
+    with open(os.path.join(repo.batch_dir(), "decisions.md"), encoding="utf-8") as f:
+        text = f.read()
+    assert "# HER-9-s1" in text and "**Question.** wide or narrow?" in text and "**Switch back.** widen it" in text, text
+    with open(os.path.join(repo.batch_dir(), "notes-HER-9-s2.txt"), encoding="utf-8") as f:
+        notes = f.read()
+    assert "## Rulings made earlier in this epic" in notes and "(b) narrow" in notes and "Build the narrow one." in notes, notes
+    assert repo.has("archive/HER-9-s1/decisions.md") and "Ruling: (b) narrow" in repo.prompt("HER-9-s1.build")
+
+
 def main():
+    assert batch.section_items("DONE\nfailed:\n- (none)\nmanual:\n- x | y", "failed", heading="%s:") == [], "a placeholder counted as a check"
     for name in ("decompose.md", "decompose-trim.md", "decompose-split.md", "merge.md", "spec-ticket.md", "order.md"):
         assert os.path.getsize(os.path.join(PROMPTS, name)) <= 3072, name
     assert batch.graph_errors({"subtasks": [{"n": 1, "deps": [1], "spec": "x"}]}, ".") == ["subtask 1 has no spec at x"]
@@ -2018,7 +2148,8 @@ def main():
              test_stopped_keeps_slot, test_half_epic_stays, test_retry_rewaves, test_behind_slot_waits, test_fan_epic, test_linear_epic,
              test_epic_conflict, test_epic_drive, test_decompose_trim, test_decompose_split, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
              test_resume_epic, test_epic_dirty_resume, test_unmerged_tip_refused, test_parked_kept, test_agent_commit_not_merged,
-             test_ticket_once, test_ticket_failed, test_ticket_shell, test_archive_locked, test_dirty_exempt]
+             test_ticket_once, test_ticket_failed, test_ticket_shell, test_archive_locked, test_dirty_exempt,
+             test_auto_retry, test_yield_task, test_yield_epic, test_live_retry, test_decisions]
     only = os.environ.get("WF2_SELFTEST_ONLY")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         results = []

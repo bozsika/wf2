@@ -31,4 +31,5 @@ DONE
 <at most 5 lines: what collided, and how you resolved it>
 ```
 
-or `BLOCKED: <question>` on the first line.
+or `BLOCKED: <question>` on the first line. Nobody is waited for: a ruling on which requirement
+gives way comes back in this session, and you finish the merge on it.

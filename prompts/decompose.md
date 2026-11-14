@@ -42,4 +42,4 @@ Do not edit product code, do not commit. If you are told to wrap up, write `grap
 you have settled and return.
 
 Return `DECOMPOSED` then one line per subtask (n, title, deps, tier), or `BLOCKED: <question>` on
-the first line.
+the first line. A ruling comes back in this session: finish on it.
