@@ -1243,7 +1243,7 @@ class Batch:
         if self.place(slot["path"]) != before or dirty_paths(slot["path"]):
             self.wipe(slot["path"], slot["name"])
             git(slot["path"], "checkout", "-q", "-B", slot["branch"], before[1])
-        evidence = "%s/%s" % (slot["path"], rel)
+        evidence = self.keep_evidence(os.path.join(slot["path"], rel), "drive-%s" % item["id"])
         found = {k: section_items(text, k, heading="%s:") if ok else [] for k in ("shown", "failed", "manual")}
         body = text if ok else "The drive agent returned no report: %s" % (text[:300] or res["stderr"][:200] or "nothing")
         with open(os.path.join(item["run_dir"], "drive.md"), "w", encoding="utf-8") as f:
@@ -1253,6 +1253,36 @@ class Batch:
         counts = "%d shown, %d failed, %d left manual" % tuple(len(found[k]) for k in ("shown", "failed", "manual"))
         self.set(item, drive={"line": "%s; evidence in %s" % (counts if ok else "no report, see drive.md", evidence),
                               "failed": found["failed"]})
+
+    def keep_evidence(self, src, name):
+        """Move a drive's scratch out of its slot into the batch dir, so the slot is left without it.
+        The kept copy ignores itself: screenshots, probe output and host logs are throwaway and never
+        ride into the batch record's commit."""
+        dest = os.path.join(self.run_dir, name)
+        shutil.rmtree(dest, ignore_errors=True)
+        if os.path.isdir(src):
+            shutil.move(src, dest)
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, ".gitignore"), "w", encoding="utf-8") as f:
+            f.write("*\n")
+        return fwd(dest)
+
+    def record_batch(self):
+        """Commit the finished batch's record (manifest, decisions) on the integration branch. Only the
+        batch dir's own paths are committed; whatever else the checkout has staged stays staged."""
+        try:
+            co = self.checkout()
+            rel = fwd(os.path.relpath(self.run_dir, co))
+            files = lines_of(co, "ls-files", "-c", "-o", "--exclude-standard", "--", rel)
+            if not files:
+                return
+            git(co, "add", "--", *files)
+            if git(co, "diff", "--cached", "--quiet", "--", *files, check=False).returncode == 0:
+                return
+            git(co, "commit", "-q", "-m", "Record the batch %s" % self.m["id"], "--", *files, env=commit_env())
+            print("Batch record: committed on %s" % self.b["integration"])
+        except GitError as e:
+            print("Batch record: not committed, %s" % str(e)[-200:])
 
     def place(self, path):
         return (git(path, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip(), out(path, "rev-parse", "HEAD"))
@@ -2295,6 +2325,8 @@ class Batch:
         self.m["status"] = "done" if done else "capped"
         self.save()
         self.report()
+        if done:
+            self.record_batch()
         return 0 if done else 2
 
     def report(self):

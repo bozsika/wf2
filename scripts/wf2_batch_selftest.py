@@ -3,6 +3,7 @@
 process, a fake `claude` and shell gates. Nothing here needs an agent, dotnet or the network."""
 import contextlib
 import io
+import glob
 import json
 import os
 import re
@@ -148,7 +149,7 @@ class Repo:
         with open(os.path.join(self.root, ".claude/wf/config.json"), "w", encoding="utf-8") as f:
             json.dump(config, f, indent=1)
         self.write("kb/failure-modes/impl.md", "---\nname: impl\ndescription: Doc\nphases: [implement, review]\n---\nBody.\n")
-        self.write(".gitignore", ".claude/wf/runs/\n.claude/wf/*.log\n.claude/wf/*.txt\n.claude/wf/specs/\n.claude/wf/test-durations.json\n"
+        self.write(".gitignore", ".claude/wf/runs/**/*.log\n.claude/wf/runs/**/*.json\n!.claude/wf/runs/**/manifest.json\n.claude/wf/*.log\n.claude/wf/*.txt\n.claude/wf/specs/\n.claude/wf/test-durations.json\n"
                                  "fixtures/deep/\n.smoke-env.json\n")
         self.write(core.LESSONS, "")
         self.write("seed.txt", "seed\n")
@@ -219,8 +220,16 @@ class Repo:
         change(m)
         wf_manifest.save(self.batch_dir(prefix), m)
 
-    def log(self, ref="main"):
-        return self.git("log", "--format=%s", ref).splitlines()
+    def log(self, ref="main", record=False):
+        """The subjects on `ref`, newest first; the batch's own record commit only when `record` is set."""
+        subjects = self.git("log", "--format=%s", ref).splitlines()
+        return subjects if record else [s for s in subjects if not s.startswith("Record the batch ")]
+
+    def work_tip(self, ref="main"):
+        """The newest commit on `ref` that is not the batch's record commit."""
+        if self.git("log", "-1", "--format=%s", ref).startswith("Record the batch "):
+            return self.git("rev-parse", ref + "^")
+        return self.git("rev-parse", ref)
 
     def event_lines(self):
         if not os.path.exists(self.events):
@@ -590,7 +599,7 @@ def test_two_slot_queue(td):
     assert not [p for p in os.listdir(os.path.join(repo.td, "prompts")) if p.startswith("merge-")], "a union path needs no agent"
     m = repo.manifest()
     assert m["status"] == "done" and all(s["status"] == "closed" for s in m["subtasks"])
-    tip = repo.git("rev-parse", "main")
+    tip = repo.work_tip()
     assert repo.wave_builds() == [tip], "one build of the merged tree: %s" % repo.event_lines()
     build_line = next(ln for ln in repo.event_lines() if ln.startswith("build %s root" % tip))
     assert "orchestrator" in build_line and "gate" in build_line and "build" in build_line.split("root")[1], build_line
@@ -622,7 +631,7 @@ def test_slot_stacks(td):
     one, two = repo.sub(m, "HER-1"), repo.sub(m, "HER-2")
     assert two["base"] == one["commit"], "the second spec stacked on the first"
     assert repo.log()[:2] == ["[HER-2] Add b", "[HER-1] Add a"] and not repo.merges(), repo.log()
-    assert repo.item(m, "HER-2")["tip"] == repo.git("rev-parse", "main")
+    assert repo.item(m, "HER-2")["tip"] == repo.work_tip()
     assert repo.wave_builds() == [], "a fast-forward tree is the one the last run built"
     assert repo.tickets() == ["HER-1", "HER-2"]
 
@@ -793,7 +802,7 @@ def test_agent_moves_head(td):
     assert r.returncode == 2, r.stdout + r.stderr
     m = repo.manifest()
     assert repo.sub(m, "HER-2")["status"] == "parked" and "moved HEAD" in repo.item(m, "HER-2")["stop"], m["items"]
-    assert "the agent committed" not in repo.log() and repo.git("rev-parse", "main") == repo.item(m, "HER-1")["tip"]
+    assert "the agent committed" not in repo.log() and repo.work_tip() == repo.item(m, "HER-1")["tip"]
     assert repo.git("symbolic-ref", "--short", "HEAD") == "main" and repo.tickets() == ["HER-1"]
     repo.clean_root()
 
@@ -860,7 +869,7 @@ def test_resume_mid_build(td):
     kill_driver(driver)
     os.remove(os.path.join(repo.root, "hold-build"))
     wait_for(lambda: not repo.held_lock("build"), "the orphan build")
-    merge = repo.git("rev-parse", "main")
+    merge = repo.work_tip()
 
     def unsaved(m):
         m["batch"].update(wave_stage="merging", built_at=None)
@@ -869,7 +878,7 @@ def test_resume_mid_build(td):
     repo.set_manifest(unsaved)
     r = repo.driver("resume", repo.batch_dir())
     assert r.returncode == 0, r.stdout + r.stderr
-    assert repo.git("rev-parse", "main") == merge and len(repo.merges()) == 1, "nothing merged twice"
+    assert repo.work_tip() == merge and len(repo.merges()) == 1, "nothing merged twice"
     assert repo.wave_builds() == [merge, merge], "the merged tree was built again"
     assert sorted(repo.tickets()) == ["HER-1", "HER-2"]
 
@@ -886,11 +895,11 @@ def test_resume_mid_merge(td):
     wait_for(lambda: os.path.exists(os.path.join(repo.td, "agent-on")), "the merge agent")
     assert repo.manifest()["batch"]["merging"]["slot"] == "slot-b"
     kill_driver(driver)
-    tip = repo.git("rev-parse", "main")
+    tip = repo.work_tip()
     resumed = repo.spawn("resume", repo.batch_dir())
     time.sleep(1.5)
     assert resumed.poll() is None and repo.held_lock("orchestrator"), "resume runs under a live merge agent"
-    assert repo.git("rev-parse", "main") == tip and repo.prompt("merge-slot-b-w1.merge").count("=====") == 1
+    assert repo.work_tip() == tip and repo.prompt("merge-slot-b-w1.merge").count("=====") == 1
     repo.touch("go-agent")
     output = resumed.communicate(timeout=180)[0]
     resumed.stdout.close()
@@ -1177,7 +1186,7 @@ def test_fan_epic(td):
     assert not any("archive/" in ln for ln in shipped), "a subtask's own record is not what it shipped"
     assert "Never switch, rebase, reset, merge or push" in notes and "merges your branch when the wave ends" in notes
     assert "Upstream delivery notes" not in repo.prompt("HER-9-s1.retrieve"), "no deps, no notes"
-    tip = repo.git("rev-parse", "main")
+    tip = repo.work_tip()
     assert [repo.slot_head(i) for i in range(3)] == [tip] * 3
     metrics = subprocess.run([sys.executable, os.path.join(SCRIPTS, "wf_metrics.py"), "--runs-dir", "archive", "--no-transcripts"],
                              cwd=repo.root, capture_output=True, text=True)
@@ -1200,7 +1209,7 @@ def test_linear_epic(td):
     assert r.returncode == 0, r.stdout + r.stderr
     m = repo.manifest()
     assert all(s["slot"] == repo.item(m, "HER-9")["slot"] for s in m["subtasks"] if s.get("epic")), m["subtasks"]
-    assert len(repo.merges()) == 1 and repo.wave_builds() == [repo.git("rev-parse", "main")], repo.log()
+    assert len(repo.merges()) == 1 and repo.wave_builds() == [repo.work_tip()], repo.log()
     assert sorted(repo.tickets()) == ["HER-1", "HER-9"]
     assert "Browser drive" not in repo.prompt("HER-9-s1.retrieve") and "Drive:" not in r.stdout, "no epic.drive, no drive"
 
@@ -1262,7 +1271,12 @@ def test_epic_drive(td):
     assert "capture .claude/wf/runs/HER-9-drive/drive-spec.json" in prompt and "Read `kb/drive.md` in full" in prompt, prompt
     assert repo.git("show", "main:seed.txt") == "seed", "what the drive agent edited is not merged"
     assert repo.git("status", "--porcelain", "--untracked-files=no", cwd=repo.slot_paths[0]) == "", "nor left in the slot"
-    assert os.path.exists(os.path.join(repo.slot_paths[0], ".claude/wf/runs/HER-9-drive/a.png")), "the evidence stays"
+    assert not os.path.exists(os.path.join(repo.slot_paths[0], ".claude/wf/runs/HER-9-drive")), "the evidence leaves the slot"
+    batch = glob.glob(os.path.join(repo.root, ".claude/wf/runs/batch-*"))[0]
+    assert os.path.exists(os.path.join(batch, "drive-HER-9/a.png")), "the evidence is kept in the batch dir"
+    shown = repo.git("show", "--name-only", "--format=%s", "main")
+    assert shown.startswith("Record the batch "), shown
+    assert "manifest.json" in shown and "drive-HER-9" not in shown, "the batch commit holds the record, not the evidence: " + shown
     assert "tab two is hidden | an empty strip" in repo.git("show", "main:archive/HER-9/drive.md"), "the drive ran before the record"
     rec = wf_manifest.load(os.path.join(repo.root, "archive/HER-9"))
     assert [p["status"] for p in rec["phases"] if p["phase"] == "epic-drive"] == ["pass"], rec["phases"]
