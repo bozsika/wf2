@@ -26,14 +26,10 @@ KB dir (as passed by the caller), repo root, gate script path.
    Inline `[a, b]` lists only. Body ≤150 lines, dense, no filler.
    `phases:` — see `commands/init.md`'s KB README template for what it does;
    tag every doc that serves specific phases only, omit the key when the doc
-   genuinely belongs everywhere. **`plan` gates phase-0 visibility**: a doc that
-   constrains design choices — what approach is possible or forbidden,
-   architecture, domain semantics, placement conventions — must list `plan` or
-   the plan phase never sees it; a doc about implementation mechanics (how to
-   edit safely, timing traps, verification quirks) must NOT list `plan`, so the
-   spec-time selection stays lean. When in doubt: conventions/decisions/domain
-   lean toward including `plan`, failure modes lean toward omitting it (the
-   post-plan rerun catches those).
+   genuinely belongs everywhere. The driver selects only for `implement` (the
+   build agent's brief, which the plan agent also reads) and `review` (docs
+   whose `paths:` own a changed file; never a `broad: true` doc). A doc the
+   build agent should see must list `implement`; `plan` selects nothing.
    **`description:` is what selects the doc** — a selection agent reads the full
    index and picks by relevance of the description to the work, so make it name
    the mechanism and its trigger situation in one sharp line ("X looks right but

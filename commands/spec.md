@@ -48,8 +48,8 @@ have written every sentence? If not, cut it.
 Do not invent success criteria the user did not imply; if they are unclear from
 the text, ask before writing.
 A criterion only a human driving the app can confirm (an interaction flow, a
-save/refuse behaviour as experienced) is written `manual: <criterion>` — nothing
-in the pipeline drives the UI, so an unmarked one just becomes noise a later
+save/refuse behaviour as experienced) is written `manual: <criterion>` — the
+pipeline drives the UI only to reproduce a `drive:` bug symptom, so an unmarked one just becomes noise a later
 phase has to hand back anyway. Marking it at spec time is what keeps it out of
 every machine phase and in the human testers' hands.
 

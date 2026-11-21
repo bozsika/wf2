@@ -54,7 +54,9 @@ LESSONS = ".claude/wf/lessons.jsonl"
 # it the MCP servers' schemas load in full instead of by name.
 TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash", "Agent", "ToolSearch"]
 BUILD_CMD = re.compile(r"\bdotnet\s+build\b")
-CHANGED_ARGS_LIMIT = 20000  # Under Windows' 32 KB command line, with room for the runner's own words.
+# A whole test command stays under this: Git for Windows' bash, started from here, keeps only about
+# 8190 characters of its `-c` string and runs the cut command without an error.
+TEST_CMD_LIMIT = 6000
 # Credentials outranking the subscription login would bill the workers elsewhere.
 BILLING_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID")
 STRIP_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_AGENT_SDK_VERSION") + BILLING_ENV
@@ -928,19 +930,19 @@ def gate_plan(cfg, changed, classes=(), run_dir=None, drive=False, scoped=False)
         steps.append(("drive", g["drive"].format(run=run_dir or ".")))
     tests = (g.get("tests_after_fix") if scoped else None) or g["tests"]
     if tests:
-        batches = changed_batches(changed)
-        batches[-1] = (batches[-1] + " " + " ".join("--class %s" % shlex.quote(c) for c in classes)).strip()
-        steps += [("tests", tests.format(args=args)) for args in batches]
+        args = ["--changed %s" % shlex.quote(p) for p in changed] + ["--class %s" % shlex.quote(c) for c in classes]
+        steps += [("tests", tests.format(args=a)) for a in test_arg_batches(tests, args)]
     return steps
 
 
-def changed_batches(changed):
-    """`--changed` arguments, one string per test command. A list past the command line limit becomes
-    several commands, not a shorter list: any changed path may be what selects a test project."""
+def test_arg_batches(template, args):
+    """`args` joined into one string per test command, each command `template` filled with it staying
+    under TEST_CMD_LIMIT. A list past the limit becomes several commands, not a shorter list: any
+    changed path may be what selects a test project."""
+    room = TEST_CMD_LIMIT - len(template.format(args=""))
     batches = [""]
-    for p in changed:
-        arg = "--changed %s" % shlex.quote(p)
-        if batches[-1] and len(batches[-1]) + len(arg) + 1 > CHANGED_ARGS_LIMIT:
+    for arg in args:
+        if batches[-1] and len(batches[-1]) + len(arg) + 1 > room:
             batches.append("")
         batches[-1] = (batches[-1] + " " + arg).strip()
     return batches
@@ -1111,7 +1113,7 @@ def setup(cfg, a):
     if getattr(a, "prefix", None):
         facts["prefix"] = a.prefix
     st = dict(facts, spec=a.spec, step="retrieve", tier=None, build={}, fix_attempts=0, review_done=False,
-              findings=[], reviewer_tests={}, no_review=a.no_review, no_commit=a.no_commit, no_ticket=a.no_ticket)
+              findings=[], no_review=a.no_review, no_commit=a.no_commit, no_ticket=a.no_ticket)
     brief = os.path.join(run_dir, "brief.md")
     spec_copy = os.path.join(run_dir, "spec.md")
     if cfg["brief"]["command"]:
@@ -1378,13 +1380,7 @@ def step_fix(cfg, run_dir, st):
     for x in raw_manual(st):
         st.setdefault("manual_stale", {}).setdefault(x, attempt)
     mf("phase-start", "--run-dir", run_dir, "--phase", "fix", "--attempt", str(attempt), "--agent", "fix")
-    deny = os.path.join(run_dir, "reviewer-tests.json")
-    guarded = dict(st["reviewer_tests"])
     env = {}
-    if guarded:
-        with open(deny, "w", encoding="utf-8") as f:
-            json.dump(list(guarded), f)
-        env["WF2_EDIT_DENY"] = os.path.abspath(deny)
     findings = st.get("findings_file")
     if st.get("gate_reason"):
         findings = "%s (%s)" % (findings, st["gate_reason"])
@@ -1411,8 +1407,6 @@ def step_fix(cfg, run_dir, st):
     if ret["status"] != "DONE" or res["exit"] != 0:
         raise Stop("capped", "the fix agent returned no DONE (%s, exit %s): %s; the diff is kept. Continue with `wf2.py resume %s`."
                    % (res.get("subtype"), res.get("exit"), (res["result"] or res["stderr"])[:300], run_dir))
-    if file_hashes(list(guarded)) != guarded:
-        raise Stop("capped", "the fix agent changed a test the reviewer edited; the diff is kept for inspection", retry=False)
     st["step"] = "gate"
 
 
@@ -1444,7 +1438,7 @@ def step_review(cfg, run_dir, st):
     prompt = prompt_text("review.md", brief="%s/brief.md" % run_dir, spec="%s/spec.md" % run_dir, checklist=cfg["review"]["checklist"] or "(none)",
                          kb=review_kb_list(cfg, run_dir, st, changed), summary=summary, changed="\n".join(changed), delta=delta)
     before = file_hashes(changed)
-    env = {"WF2_EDIT_ONLY": cfg["review"]["edit_only"]}
+    env = {"WF2_EDIT_ONLY": "^$"}
     cap = cfg["caps"]["review_delta"] if rounds > 1 else cfg["caps"]["review"]
     res = run_agent(cfg, run_dir, "review", prompt, cap=cap, env_extra=env, phase="review", attempt=rounds)
     data = parse_findings(res["result"])
@@ -1467,18 +1461,8 @@ def step_review(cfg, run_dir, st):
     after_set = changed_files(run_dir)
     after = file_hashes(after_set)
     edited = [p for p in after_set if after.get(p) != before.get(p)]
-    test_re = cfg["review"]["edit_only"]
-    product = [p for p in edited if not re.search(test_re, p)]
-    tests = [p for p in edited if re.search(test_re, p)]
-    for p in product:
-        findings.append({"severity": "Critical", "file": p, "line": 0, "claim": "the reviewer changed a product file", "fix_hint": "review the edit"})
-    if tests:
-        st["reviewer_tests"].update({p: after[p] for p in tests if p in after})
-        outcome = run_tests(cfg, tests, os.path.join(run_dir, "review-tests-%d.log" % rounds))
-        if outcome != 0:
-            findings.append({"severity": "Critical", "file": tests[0], "line": 0,
-                             "claim": "a test the reviewer wrote or strengthened is red: see review-tests-%d.log" % rounds,
-                             "fix_hint": "make the product meet the test; the test stays"})
+    for p in edited:
+        findings.append({"severity": "Critical", "file": p, "line": 0, "claim": "the reviewer changed a file; reviewers edit nothing", "fix_hint": "review the edit"})
     with open(os.path.join(run_dir, "findings-%d.json" % rounds), "w", encoding="utf-8") as f:
         json.dump(dict(data, findings=findings), f, indent=2, ensure_ascii=False)
     st["manual"] = data.get("manual") or st.get("manual") or []
@@ -1524,8 +1508,10 @@ def run_tests(cfg, files, log):
                 return 1
     if not cfg["test"]["run"]:
         return 0
-    args = " ".join("--changed %s" % shlex.quote(p) for p in files)
-    return wf_verify.run_cmd(cfg["test"]["run"].format(args=args), log, env=cmd_env(cfg))["exit"]
+    run = cfg["test"]["run"]
+    exits = [wf_verify.run_cmd(run.format(args=a), log, env=cmd_env(cfg))["exit"]
+             for a in test_arg_batches(run, ["--changed %s" % shlex.quote(p) for p in files])]
+    return next((code for code in exits if code != 0), 0)
 
 
 def raw_manual(st):
@@ -2306,22 +2292,6 @@ def selftest():
             subprocess.run(["git", "checkout", "-q", "--", "product.txt"], check=True)
             shutil.rmtree(run_dir)
 
-            # A fix agent that touches a reviewer-edited test stops the run.
-            config["wf2"]["review"]["edit_only"] = r"^tests/"
-            with open(CONFIG, "w") as f:
-                json.dump(config, f)
-            cfg = load_config()
-            code = run("S4.md", "# T4\n## Issue\ni\n## Success criteria\n- c\n", {
-                "retrieve": retrieve,
-                "build": [{"write": {"product.txt": "s4\n"}, "result": "DONE\nsubject: S4\nP.\n"}],
-                "review": [{"write": {"tests/a.txt": "strong\n"},
-                            "result": '```json\n{"findings": [{"severity": "Critical", "file": "x", "line": 1, "claim": "c", "fix_hint": "h"}]}\n```'}],
-                "fix": [{"write": {"tests/a.txt": "weak\n"}, "result": "DONE\nweakened"}],
-            }, no_commit=True)
-            assert code == 2
-            run_dir = [d for d in glob.glob(".claude/wf/runs/*") if os.path.isdir(d)][0]
-            assert wf_manifest.load(run_dir)["status"] == "capped"
-            assert open("tests/a.txt").read() == "weak\n", "the refused diff stays for inspection"
 
             def clean():
                 shutil.rmtree(".claude/wf/runs", ignore_errors=True)

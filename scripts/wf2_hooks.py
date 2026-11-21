@@ -6,8 +6,8 @@ what the driver owns, the role's edit fence, and the soft cap on rounds. `post` 
 and on shell commands): one line per KB doc owning an edited
 path, which is how a build agent learns of an implementation-time failure mode before its next
 edit there; about 280 bytes per doc. The driver registers both per worker through --settings. Env: WF2_RUN (run dir),
-WF2_ROLE, WF2_SOFT_CAP (0 = record only), WF2_EDIT_ONLY / WF2_EDIT_DENY (regex / json file
-of forbidden paths), WF2_KB_PATHS (json from the driver)."""
+WF2_ROLE, WF2_SOFT_CAP (0 = record only), WF2_EDIT_ONLY (regex of the
+paths the role may edit; `^$` for none), WF2_KB_PATHS (json from the driver)."""
 import contextlib
 import json
 import os
@@ -262,11 +262,6 @@ def denial(hook, env):
         only = env.get("WF2_EDIT_ONLY")
         if only and not re.search(only, fp):
             return "%s is out of bounds for the %s agent: it may edit only paths matching %s" % (fp, env.get("WF2_ROLE"), only)
-        deny_file = env.get("WF2_EDIT_DENY")
-        if deny_file and os.path.exists(deny_file):
-            with open(deny_file, encoding="utf-8") as f:
-                if fp in json.load(f):
-                    return "%s is a test the reviewer edited: it is evidence, and weakening it is not a fix" % fp
     return None
 
 
@@ -469,12 +464,7 @@ def selftest():
         fence = dict(env, WF2_ROLE="review", WF2_EDIT_ONLY=r"^tests/")
         assert denial(call("Edit", file_path=short_file), fence)
         assert not denial(call("Edit", file_path=os.path.join(td, "tests", "a.cs")), fence)
-        deny = os.path.join(td, "deny.json")
-        with open(deny, "w", encoding="utf-8") as f:
-            json.dump(["tests/a.cs"], f)
-        barred = dict(env, WF2_EDIT_DENY=deny)
-        assert denial(call("Edit", file_path=os.path.join(td, "tests", "a.cs")), barred)
-        assert not denial(call("Edit", file_path=short_file), barred)
+        assert denial(call("Edit", file_path=os.path.join(td, "tests", "a.cs")), dict(env, WF2_ROLE="review", WF2_EDIT_ONLY="^$"))
 
         # A batch of two tools is one round; a row streamed twice counts once; a subagent's rows
         # are its own.

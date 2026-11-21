@@ -125,11 +125,10 @@ overwrite.
       ---
       Dense technical body.
 
-      phases: (optional) names the phases the doc serves — plan, implement,
-      review. A doc without the key serves them all. A doc that constrains
-      design choices (architecture, domain semantics, conventions,
-      design-invalidating failure modes) must list plan; implementation-mechanics
-      docs must not.
+      phases: (optional) names the phases the doc serves — implement, review.
+      A doc without the key serves them all. implement reaches the build
+      agent's brief (the plan agent reads the same brief); review reaches the
+      reviewer only through paths: ownership of a changed file.
 
       Selection is by description: a selection agent reads the doc index
       (path :: phases :: description) and picks by relevance, so the

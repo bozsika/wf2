@@ -33,9 +33,9 @@ after range.
 - **Each run costs a build and a fixture start.** A red run returns each failure's message and
   its source frames: act on that, and open the log only for what it leaves out. Fix every failure
   a run reports before the next run; never re-run to learn one more. A Smoke class is the gate's,
-  not the inner loop's: do not name one with `--class` unless you wrote or edited it. A warning
-  the run prints about a test you added, such as a time budget, is yours: one attempt to clear
-  it, then leave it to the review.
+  not the inner loop's: do not name one with `--class` unless you wrote or edited it. A time
+  reading or budget warning the run prints is information, not a task: never cut, narrow, merge
+  or reorder a test, or move its setup, to lower it.
 - **The test rule.** A task's tests are the plan's Verification map and nothing more, or, with no
   plan, one scenario test per criterion story. Extend an existing scenario before adding a method.
   A branch gets no test unless a criterion names it. The brief's rules digest says where tests go.

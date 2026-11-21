@@ -438,7 +438,7 @@ def test_gate_plan(td):
     paths = ["src/%04d-a-quite-long-file-name-to-pass-the-limit.cs" % i for i in range(700)] + ["Custom/M/a.cs", "Hosts/h.cs", "tests/a.cs"]
     plan = core.gate_plan(many, paths, ["K"])
     tests = [c for kind, c in plan if kind == "tests"]
-    assert len(tests) > 1 and all(len(c) <= core.CHANGED_ARGS_LIMIT + 40 for c in tests), [len(c) for c in tests]
+    assert len(tests) > 1 and all(len(c) <= core.TEST_CMD_LIMIT for c in tests), [len(c) for c in tests]
     named = [p for c in tests for p in re.findall(r"--changed (\S+)", c)]
     assert named == paths, "every changed path reaches a test command"
     assert sum("--class K" in c for c in tests) == 1 and "--class K" in tests[-1]

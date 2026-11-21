@@ -24,8 +24,7 @@ Check, in this order:
 1. **Criteria.** Is each success criterion met by the code?
 2. **Tests.** Map each criterion to the test the plan's Verification map names. A criterion without
    a test that fails when the behaviour is reverted is Critical, for the fixer: you write no tests
-   and edit no file. A branch no criterion names needs no test. Weigh the method and time delta and
-   the budgets against the checklist.
+   and edit no file. A branch no criterion names needs no test.
 3. **Gaps.** Compare each `gaps:` line against the spec. A gap the spec asks for and that needs no
    user decision is Critical, whatever reason it cites, unless it is an evidence gap.
 4. **Evidence gaps.** A screenshot or a browser drive is evidence, not behaviour. When a test in
