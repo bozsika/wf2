@@ -37,7 +37,7 @@ after range.
   reading or budget warning the run prints is information, not a task: never cut, narrow, merge
   or reorder a test, or move its setup, to lower it.
 - **The test rule.** A task's tests are the plan's Verification map and nothing more, or, with no
-  plan, one scenario test per criterion story. Extend an existing scenario before adding a method.
+  plan, one scenario test per criterion story. Extend a scenario only with the next step of its story.
   A branch gets no test unless a criterion names it. The brief's rules digest says where tests go.
   Before you return, hold each criterion that is not manual or screenshot against your `tests:`
   lines: every clause of it needs a test that goes red when that behaviour is reverted. A test of

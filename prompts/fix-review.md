@@ -16,7 +16,7 @@ Changed files so far:
   your return which shot could not be produced and what a human should look at. The re-review
   routes it to a manual check.
 - A missing-test finding is met by one scenario test that fails with the behaviour reverted. Extend
-  an existing scenario before adding a method.
+  a scenario only with the next step of its story.
 - A red test is a product bug or a wrong test, in that order, and you decide. The only escalation
   is that the spec and the product disagree: return `BLOCKED: <what the spec requires and what the
   product does>`.
