@@ -1283,6 +1283,93 @@ def test_epic_drive(td):
     assert repo.tickets() == ["HER-9"]
 
 
+def test_tree_review(td):
+    """With review.tree a batch that ends done is read once as a whole in the orchestrator checkout:
+    the range runs from the batch's start, the drafts it wrote are listed, what it left outside them
+    is named and not undone, and the next batch's review starts where this one ended."""
+    report = ("```\nDONE\ndrafts:\n- .claude/wf/specs/d-one-home.md | one home for the lookup\n"
+              "user:\n- anyone may run the export | a.txt:1\n```\n")
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]},
+              "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]},
+              "tree-review": {"tree_review": [{"write": {".claude/wf/specs/d-one-home.md": "# One home\n", "stray.txt": "x\n"},
+                                               "result": report}]}}
+    repo = Repo(td, "tree", script, slots=1, cfg={"review": {"tree": {"enabled": True, "docs": ["kb/structure.md"]}},
+                                                  "decide": {"docs": ["kb/grants.md"]}})
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    start = repo.git("rev-parse", "main")
+    r = repo.driver("batch", "--kind", "task", "HER-1", "--slots", "1", "--tier", "simple")
+    assert r.returncode == 0, r.stdout + r.stderr
+    first = repo.git("rev-parse", "refs/wf2/tree-reviewed/main")
+    assert first == repo.work_tip(), "the review ended on the tip the batch landed"
+    assert "Tree review (%s..%s): 1 draft specs, 1 left to the user" % (start[:8], first[:8]) in r.stdout, r.stdout
+    assert "Draft spec: .claude/wf/specs/d-one-home.md" in r.stdout and "Draft: .claude/wf/specs/d-one-home.md | one home" in r.stdout, r.stdout
+    assert "For the user: anyone may run the export | a.txt:1" in r.stdout, r.stdout
+    assert "Left in the checkout by the review, not undone: stray.txt" in r.stdout, r.stdout
+    assert os.path.exists(os.path.join(repo.root, "stray.txt")), "the user's checkout is never wiped"
+    prompt = repo.prompt("tree-review.tree_review")
+    assert "`%s..%s`" % (start, first) in prompt and "A batch has landed on `main`" in prompt, prompt
+    assert "Read `kb/structure.md` first" in prompt and "Read `kb/grants.md`" in prompt, prompt
+    assert "':(exclude).claude/wf' ':(exclude)archive'" in prompt and "At most 5" in prompt, prompt
+    m = repo.manifest()
+    assert [(x["phase"], x["status"], x["artifact"]) for x in m["phases"] if x["phase"] == "tree-review"] == [
+        ("tree-review", "pass", "tree-review.md")], m["phases"]
+    shown = repo.git("show", "--name-only", "--format=%s", "main")
+    assert shown.startswith("Record the batch ") and "tree-review.md" in shown, "the report rides in the batch record: " + shown
+    # The drafts dir is run bookkeeping, never dirt: the next batch starts, and reads on from `first`.
+    os.remove(os.path.join(repo.root, "stray.txt"))
+    r = repo.driver("batch", "--kind", "task", "HER-2", "--slots", "1", "--tier", "simple")
+    assert r.returncode == 0, r.stdout + r.stderr
+    second = repo.git("rev-parse", "refs/wf2/tree-reviewed/main")
+    assert second != first and "Tree review (%s..%s): 0 draft specs, 1 left to the user" % (first[:8], second[:8]) in r.stdout, r.stdout
+    assert "`%s..%s`" % (first, second) in repo.prompt("tree-review.tree_review").split("=====")[1]
+    # --no-review: nobody reads the tree either.
+    repo.spec("HER-3")
+    script["HER-3"] = {"build": [build({"c.txt": "c\n"}, "Add c")]}
+    repo.write_script(script)
+    r = repo.driver("batch", "--kind", "task", "HER-3", "--slots", "1", "--tier", "simple", "--no-review")
+    assert r.returncode == 0 and "Tree review" not in r.stdout, r.stdout + r.stderr
+    assert repo.git("rev-parse", "refs/wf2/tree-reviewed/main") == second
+
+
+def test_tree_review_edges(td):
+    """A tree review that returns no report costs the batch nothing: it ends done and recorded, says
+    so, and leaves its range to the next review. Specs that join while the tree is read run when
+    the review ends, and the tree is read again from where that review ended."""
+    script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]},
+              "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]},
+              "HER-3": {"build": [build({"c.txt": "c\n"}, "Add c")]},
+              "tree-review": {"tree_review": [{"result": "I looked around."}]}}
+    repo = Repo(td, "treeedge", script, slots=1, cfg={"review": {"tree": {"enabled": True}}})
+    for t in ("HER-1", "HER-2", "HER-3"):
+        repo.spec(t)
+    start = repo.git("rev-parse", "main")
+    r = repo.driver("batch", "--kind", "task", "HER-1", "--slots", "1", "--tier", "simple")
+    assert r.returncode == 0 and "Outcome: done" in r.stdout, r.stdout + r.stderr
+    assert "Tree review (%s..%s): no report, see tree-review.md" % (start[:8], repo.work_tip()[:8]) in r.stdout, r.stdout
+    assert repo.git("rev-parse", "refs/wf2/tree-reviewed/main") == start, "a review with no report leaves its range to the next"
+    assert repo.git("log", "-1", "--format=%s", "main").startswith("Record the batch "), "the batch is recorded all the same"
+    assert [x["status"] for x in repo.manifest()["phases"] if x["phase"] == "tree-review"] == ["fail"]
+    ok = "```\nDONE\ndrafts:\nuser:\n```\n"
+    script["tree-review"] = {"tree_review": [{"mark": "reading", "wait": ["read-on"], "result": ok}, {"result": ok}]}
+    repo.write_script(script)
+    driver = repo.spawn("batch", "--kind", "task", "HER-2", "--slots", "1", "--tier", "simple")
+    wait_for(lambda: os.path.exists(os.path.join(repo.td, "reading")), "the tree review running")
+    r = repo.driver("batch", "add", "HER-3", "--kind", "task")
+    assert r.returncode == 0, r.stdout + r.stderr
+    repo.touch("read-on")
+    output = driver.communicate(timeout=240)[0]
+    driver.stdout.close()
+    assert driver.returncode == 0 and "Outcome: done" in output, output
+    assert "[HER-3] Add c" in repo.log(), "what joined while the tree was read still ran: " + output
+    after_b, after_c = repo.git("rev-parse", "main^{/Add b}"), repo.work_tip()
+    prompts = [x for x in repo.prompt("tree-review.tree_review").split("=====") if x.strip()]
+    assert "`%s..%s`" % (start, after_b) in prompts[-2], "the failed review's range is read with the next batch's"
+    assert "`%s..%s`" % (after_b, after_c) in prompts[-1], "the second read starts where the first ended"
+    assert repo.git("rev-parse", "refs/wf2/tree-reviewed/main") == after_c
+    assert [x["status"] for x in repo.manifest()["phases"] if x["phase"] == "tree-review"] == ["pass", "pass"]
+
+
 EPIC_NOTES = ["Note %d: one long line of the epic-wide technical notes, the same for every part." % i for i in range(1, 11)]
 EPIC_CRITERIA = ["- criterion %d of the epic, which subtask %d owns and must carry word for word" % (n, n) for n in (1, 2)]
 TRIM_CFG = {"epic": {"spec_check": {"min_epic_bytes": 300, "max_shared": 0.5}}}
@@ -2160,7 +2247,7 @@ def main():
              test_agent_edits_outside, test_agent_moves_head, test_partial_park, test_wave_build_red, test_resume_mid_build,
              test_resume_mid_merge, test_merge_refused, test_dirty_checkout_at_close, test_dirty_slot_leaves_pool, test_stopped_run,
              test_stopped_keeps_slot, test_half_epic_stays, test_retry_rewaves, test_behind_slot_waits, test_fan_epic, test_linear_epic,
-             test_epic_conflict, test_epic_drive, test_decompose_trim, test_decompose_split, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
+             test_epic_conflict, test_epic_drive, test_tree_review, test_tree_review_edges, test_decompose_trim, test_decompose_split, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
              test_resume_epic, test_epic_dirty_resume, test_unmerged_tip_refused, test_parked_kept, test_agent_commit_not_merged,
              test_ticket_once, test_ticket_failed, test_ticket_shell, test_archive_locked, test_dirty_exempt,
              test_auto_retry, test_yield_task, test_yield_epic, test_live_retry, test_decisions]

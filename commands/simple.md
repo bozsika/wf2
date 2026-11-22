@@ -11,5 +11,5 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/wf2.py" run $ARGUMENTS --tier simple
 ```
 
 Tell the user it is running, then stop. When the notification arrives, relay the driver's report as
-it stands. A simple run whose agent reports gaps is escalated to the review by the driver; that is
-expected, not an error.
+it stands. A simple run whose agent reports gaps, or whose diff touches a path under
+`wf2.review.always`, is escalated to the review by the driver; that is expected, not an error.

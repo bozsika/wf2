@@ -85,10 +85,11 @@ DEFAULTS = {
         "drive": {"model": "sonnet", "effort": "medium", "advisor": False},
         "order": {"model": "opus", "effort": "medium", "advisor": False},
         "decide": {"model": "opus", "effort": "high", "advisor": True},
+        "tree_review": {"model": "opus", "effort": "high", "advisor": False},
     },
     # Rounds per agent; 0 records only. Hard ceiling is twice the cap, or `uncapped_ceiling`.
     "caps": {"plan": 0, "build": 0, "fix": 0, "review": 0, "review_delta": 0, "decompose": 40, "merge": 0, "order": 40,
-             "decide": 30},
+             "decide": 30, "tree_review": 0},
     "uncapped_ceiling": 500,
     "max_fix_attempts": 2,
     # A question an agent returns (`BLOCKED: ...`) is ruled on by a decide agent and the asking session
@@ -137,7 +138,13 @@ DEFAULTS = {
     # `state` prints a ticket's current state on its last line; `transition` then runs only if that
     # matches the `move_from` regex, so a repeat or a ticket a human advanced stays put. Both or neither.
     "ticket": {"transition": None, "comment_instruction": None, "state": None, "move_from": None, "timeout_s": 300},
-    "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40},
+    # `always`: globs; a run that changed a path matching one is reviewed whatever its tier and however
+    # small its diff. Only `--no-review` outranks it.
+    # `tree`: one review of everything a finished batch landed, on the merged tree, for what no review
+    # of a single diff can see. It writes draft specs under `out` and decides nothing. `docs`: the
+    # project's structure rules it reads first. `max_drafts`: the most drafts one review writes.
+    "review": {"checklist": None, "edit_only": r"^tests/|\.Tests/", "test_only_skip_lines": 40, "always": [],
+               "tree": {"enabled": False, "docs": [], "out": ".claude/wf/specs", "max_drafts": 5}},
     "path_triggers": True,
     "tier": {"large_extract_bytes": 15000, "large_criteria": 12},
     # `defs`: {path, branch, database, port}. `seed.copy`: paths a checkout lacks because git does not
@@ -1365,7 +1372,11 @@ def step_gate(cfg, run_dir, st):
 
 
 def needs_review(cfg, st, changed):
-    if st["no_review"] or st["tier"] == "simple":
+    if st["no_review"]:
+        return False
+    if any(path_matches(p, cfg["review"]["always"]) for p in changed):
+        return True
+    if st["tier"] == "simple":
         return False
     tests = cfg["review"]["edit_only"]
     only_tests = changed and all(re.search(tests, p) for p in changed)
@@ -2310,6 +2321,13 @@ def selftest():
             with open("tests/new.txt", "w") as f:
                 f.write("x\n")
             assert not needs_review(skip, {"no_review": False, "tier": "task"}, ["tests/new.txt"])
+            # review.always: a matching path is reviewed in a simple run and under the test-only skip;
+            # only --no-review outranks it.
+            always = merged(skip, {"review": {"always": ["tests/**", "Core/*/Security/**"]}})
+            assert needs_review(always, {"no_review": False, "tier": "task"}, ["tests/new.txt"])
+            assert needs_review(always, {"no_review": False, "tier": "simple"}, ["product.txt", "Core/Business/Security/Grant.cs"])
+            assert not needs_review(always, {"no_review": False, "tier": "simple"}, ["product.txt"])
+            assert not needs_review(always, {"no_review": True, "tier": "simple"}, ["Core/Business/Security/Grant.cs"])
 
             # Criticals surviving the fix-review stop with that round's findings on record.
             clean()

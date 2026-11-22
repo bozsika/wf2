@@ -48,7 +48,17 @@ renamed aside) and the slot takes the waiting spec. `batch retry [<spec-id>...]`
 parked, failed and skipped specs back to run, all or the named ones, on the running driver
 without a restart; with no driver running it is `resume --retry`.
 
+With `wf2.review.tree.enabled`, a batch that ends done is read once more as a whole: one agent in
+the integration checkout reads everything landed since the last such review (the batch, and any
+single runs before it) for what no review of one diff sees: one thing written twice, one question
+answered two ways, dependencies pointing the wrong way, access, unchecked couplings. It writes
+draft specs under `wf2.review.tree.out` and lists what it leaves to the user; it fixes nothing.
+The driver stays up while it reads, so a new `batch` is refused for that time and a `batch add`
+joins and runs when the review ends. Its report is `<batch dir>/tree-review.md`. `--no-review`
+skips it.
+
 Tell the user it is running, then stop. When the notification arrives, relay the driver's report as
 it stands: per wave its specs and outcome, per spec landed, parked, stopped or skipped, per unit
-the same, the slots' busy time, the decisions made without the user, why the batch halted if it did, and the
-resume command it prints. Do not fix or merge anything yourself unless asked.
+the same, the slots' busy time, the decisions made without the user, the tree review's draft specs
+and its lines for the user, why the batch halted if it did, and the
+resume command it prints. The draft specs are proposals: the user reads them before any is run. Do not fix or merge anything yourself unless asked.
