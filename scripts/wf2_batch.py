@@ -163,6 +163,25 @@ def dirty_paths(path, untracked=True):
     return [p for p in core.wf_tree.paths_of(lines) if not exempt(p)]
 
 
+def file_digests(top):
+    """{relative path: content digest} of every file under `top`."""
+    out = {}
+    for d, _, names in os.walk(top):
+        for n in names:
+            p = os.path.join(d, n)
+            with open(p, "rb") as f:
+                out[fwd(os.path.relpath(p, top))] = hashlib.sha1(f.read()).hexdigest()
+    return out
+
+
+def draft_fence(out_rel, date, had):
+    """The tree review's edit fence: a new `<out>/<date>-<slug>.md` and nothing else. The out dir
+    also holds the user's specs, and one written the same day has a draft's name, so the names the
+    dir held before the review are refused, whatever their case."""
+    taken = "|".join(re.escape(f) for f in sorted(had) if f.startswith(date + "-"))
+    return r"^%s/%s%s-[^/]+\.md$" % (re.escape(out_rel), "(?!(?i:%s)$)" % taken if taken else "", re.escape(date))
+
+
 def untracked_files(path):
     return lines_of(path, "ls-files", "--others", "--exclude-standard")
 
@@ -1289,13 +1308,15 @@ class Batch:
     def tree_review(self):
         """One review of what landed since the last one, on the merged tree in the orchestrator
         checkout. It decides nothing and fixes nothing: its drafts are specs for a later batch, what
-        it leaves to the user is reported, and a review that failed only says so."""
+        it leaves to the user is reported, and a review that failed only says so. A batch that ends
+        more than once (specs joined during a review, a later `batch add`) keeps every review it had:
+        `tree_reviews` and `tree-review.md` gain one entry each, and the report shows them all."""
         tree = self.cfg["review"]["tree"]
         if not tree["enabled"] or self.b["options"].get("no_review"):
             return
         try:
             base, tip, changed = self.tree_range()
-            if (self.b.get("tree_review") or {}).get("tip") == tip or not changed:
+            if any(r.get("tip") == tip for r in self.b.get("tree_reviews") or []) or not changed:
                 return
             co = self.checkout()
             out_rel = fwd(tree["out"]).strip("/")
@@ -1306,15 +1327,16 @@ class Batch:
             archive = fwd(self.cfg["archive_dir"] or "").strip("/")
             docs = "\n".join("- Read `%s` first: the project's structure rules." % d for d in tree["docs"])
             rulings = "".join("\n- Read `%s`: a standing ruling on what is left to the user." % d for d in self.cfg["decide"]["docs"])
+            date = time.strftime("%Y-%m-%d")
             prompt = core.prompt_text(
                 "tree-review.md", branch=self.b["integration"], base=base, tip=tip, base_short=base[:8], tip_short=tip[:8],
                 exclude=" ".join("':(exclude)%s'" % p for p in [".claude/wf"] + ([archive] if archive else [])),
-                docs=docs, rulings=rulings, out=out_rel, date=time.strftime("%Y-%m-%d"), max_drafts=tree["max_drafts"])
+                docs=docs, rulings=rulings, out=out_rel, date=date, max_drafts=tree["max_drafts"])
             started = wf_manifest.now()
             self.say("reviewing the tree, %s..%s, %d changed files" % (base[:8], tip[:8], len(changed)))
             with core.lock(ORCH_LOCK):
-                place, dirt, had = self.place(co), set(dirty_paths(co)), set(os.listdir(out_dir))
-                env = {"WF2_EDIT_ONLY": "^%s/" % re.escape(out_rel)}
+                place, dirt, had, specs = self.place(co), set(dirty_paths(co)), set(os.listdir(out_dir)), file_digests(out_dir)
+                env = {"WF2_EDIT_ONLY": draft_fence(out_rel, date, had)}
                 res = core.run_agent(self.cfg, adir, "tree_review", prompt, cap=self.cfg["caps"]["tree_review"], env_extra=env, cwd=co)
                 block = core.return_block(res["result"])
                 if block is None and res.get("session_id") and res["result"]:
@@ -1324,23 +1346,32 @@ class Batch:
                 strays = sorted(p for p in set(dirty_paths(co)) - dirt if not p.startswith(out_rel + "/"))
                 if self.place(co) != place:
                     strays.insert(0, "HEAD moved from %s" % place[1][:8])
+                # The out dir is gitignored, so git cannot see a spec the agent changed past the fence (a shell write).
+                now = file_digests(out_dir)
+                strays += ["%s/%s (%s)" % (out_rel, p, "edited" if p in now else "deleted")
+                           for p in sorted(specs) if now.get(p) != specs[p]]
                 files = sorted("%s/%s" % (out_rel, f) for f in set(os.listdir(out_dir)) - had)
             ok = block is not None and not res["capped"]
             text = "\n".join(block).strip() if ok else (res["result"] or "").strip()
             found = {k: [ln[2:] for ln in section_items(text, k, heading="%s:")] if ok else [] for k in ("drafts", "user")}
             body = text if ok else "The tree review agent returned no report: %s" % (text[:300] or res["stderr"][:200] or "nothing")
-            with open(os.path.join(self.run_dir, "tree-review.md"), "w", encoding="utf-8") as f:
-                f.write("# Tree review, %s..%s\n\n%s\n" % (base[:8], tip[:8], body))
+            with open(os.path.join(self.run_dir, "tree-review.md"), "a", encoding="utf-8") as f:
+                f.write("# Tree review, %s..%s\n\n%s\n\n" % (base[:8], tip[:8], body))
             self.phase("tree-review", "pass" if ok else "fail", started, artifact="tree-review.md", sessions=[core.session_record(res)])
             line = "%d draft specs, %d left to the user" % (len(files), len(found["user"])) if ok else "no report, see tree-review.md"
-            self.set(self.b, tree_review={"base": base, "tip": tip, "line": line, "files": files, "drafts": found["drafts"],
-                                          "user": found["user"], "strays": strays})
+            self.keep_tree_review({"base": base, "tip": tip, "line": line, "files": files, "drafts": found["drafts"],
+                                   "user": found["user"], "strays": strays})
             # A review that failed leaves its range to the next one.
             git(self.root, "update-ref", TREE_REF % self.b["integration"], tip if ok else base)
         except Exception as e:  # the batch has landed: whatever the review dies of, it still reports and records
             with open(os.path.join(self.run_dir, "driver-error.log"), "a", encoding="utf-8") as f:
                 traceback.print_exc(file=f)
-            self.set(self.b, tree_review={"line": "not run: %s" % (str(e)[-200:] or type(e).__name__)})
+            self.keep_tree_review({"line": "not run: %s" % (str(e)[-200:] or type(e).__name__)})
+
+    def keep_tree_review(self, rec):
+        with self.mu:
+            self.b.setdefault("tree_reviews", []).append(rec)
+            self.save()
 
     def record_batch(self):
         """Commit the finished batch's record (manifest, decisions) on the integration branch. Only the
@@ -2455,8 +2486,7 @@ class Batch:
                 for d in s.get("decisions") or []:
                     print("  %s (%s): %s -> %s (%s)" % (self.label(s), d["phase"], d["question"].splitlines()[0][:200], d["choice"],
                                                        core.ruling_tag(d)))
-        tr = b.get("tree_review")
-        if tr:
+        for tr in b.get("tree_reviews") or []:
             span = " (%s..%s)" % (tr["base"][:8], tr["tip"][:8]) if tr.get("tip") else ""
             print("Tree review%s: %s" % (span, tr["line"]))
             for f in tr.get("files") or []:

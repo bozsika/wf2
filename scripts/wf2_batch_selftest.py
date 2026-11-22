@@ -35,6 +35,8 @@ root = os.path.dirname(os.environ["FAKE_SCRIPT"])
 os.makedirs(os.path.join(root, "prompts"), exist_ok=True)
 with open(os.path.join(root, "prompts", "%s.%s" % (run, role)), "a", encoding="utf-8") as f:
     f.write(prompt + "\n=====\n")
+if os.environ.get("WF2_EDIT_ONLY"):
+    open(os.path.join(root, "prompts", "%s.%s.fence" % (run, role)), "w", encoding="utf-8").write(os.environ["WF2_EDIT_ONLY"])
 script = json.load(open(os.environ["FAKE_SCRIPT"], encoding="utf-8"))
 defaults = {"retrieve": [{"result": "Coverage: none\nDocs:\n"}], "review": [{"result": '```json\n{"findings": []}\n```'}],
             "comment": [{"result": "commented"}]}
@@ -1291,12 +1293,14 @@ def test_tree_review(td):
               "user:\n- anyone may run the export | a.txt:1\n```\n")
     script = {"HER-1": {"build": [build({"a.txt": "a\n"}, "Add a")]},
               "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]},
-              "tree-review": {"tree_review": [{"write": {".claude/wf/specs/d-one-home.md": "# One home\n", "stray.txt": "x\n"},
+              "tree-review": {"tree_review": [{"write": {".claude/wf/specs/d-one-home.md": "# One home\n", "stray.txt": "x\n",
+                                                         ".claude/wf/specs/old.md": "# Changed\n"},
                                                "result": report}]}}
     repo = Repo(td, "tree", script, slots=1, cfg={"review": {"tree": {"enabled": True, "docs": ["kb/structure.md"]}},
                                                   "decide": {"docs": ["kb/grants.md"]}})
     repo.spec("HER-1")
     repo.spec("HER-2")
+    repo.write(".claude/wf/specs/old.md", "# Old\n")
     start = repo.git("rev-parse", "main")
     r = repo.driver("batch", "--kind", "task", "HER-1", "--slots", "1", "--tier", "simple")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1305,7 +1309,8 @@ def test_tree_review(td):
     assert "Tree review (%s..%s): 1 draft specs, 1 left to the user" % (start[:8], first[:8]) in r.stdout, r.stdout
     assert "Draft spec: .claude/wf/specs/d-one-home.md" in r.stdout and "Draft: .claude/wf/specs/d-one-home.md | one home" in r.stdout, r.stdout
     assert "For the user: anyone may run the export | a.txt:1" in r.stdout, r.stdout
-    assert "Left in the checkout by the review, not undone: stray.txt" in r.stdout, r.stdout
+    # A spec the agent changed is named too, though git cannot see it in the ignored drafts dir.
+    assert "Left in the checkout by the review, not undone: stray.txt, .claude/wf/specs/old.md (edited)" in r.stdout, r.stdout
     assert os.path.exists(os.path.join(repo.root, "stray.txt")), "the user's checkout is never wiped"
     prompt = repo.prompt("tree-review.tree_review")
     assert "`%s..%s`" % (start, first) in prompt and "A batch has landed on `main`" in prompt, prompt
@@ -1351,7 +1356,10 @@ def test_tree_review_edges(td):
     assert repo.git("log", "-1", "--format=%s", "main").startswith("Record the batch "), "the batch is recorded all the same"
     assert [x["status"] for x in repo.manifest()["phases"] if x["phase"] == "tree-review"] == ["fail"]
     ok = "```\nDONE\ndrafts:\nuser:\n```\n"
-    script["tree-review"] = {"tree_review": [{"mark": "reading", "wait": ["read-on"], "result": ok}, {"result": ok}]}
+    draft = ".claude/wf/specs/%s-first.md" % time.strftime("%Y-%m-%d")
+    first = "```\nDONE\ndrafts:\n- %s | one home for the lookup\nuser:\n- anyone may run the export | a.txt:1\n```\n" % draft
+    script["tree-review"] = {"tree_review": [{"mark": "reading", "wait": ["read-on"], "result": first, "write": {draft: "# First\n"}},
+                                             {"result": ok}]}
     repo.write_script(script)
     driver = repo.spawn("batch", "--kind", "task", "HER-2", "--slots", "1", "--tier", "simple")
     wait_for(lambda: os.path.exists(os.path.join(repo.td, "reading")), "the tree review running")
@@ -1368,6 +1376,46 @@ def test_tree_review_edges(td):
     assert "`%s..%s`" % (after_b, after_c) in prompts[-1], "the second read starts where the first ended"
     assert repo.git("rev-parse", "refs/wf2/tree-reviewed/main") == after_c
     assert [x["status"] for x in repo.manifest()["phases"] if x["phase"] == "tree-review"] == ["pass", "pass"]
+    # Both reviews reach the report and the review file: the second does not replace the first.
+    assert "Tree review (%s..%s): 1 draft specs, 1 left to the user" % (start[:8], after_b[:8]) in output, output
+    assert "Draft spec: %s" % draft in output, output
+    assert "For the user: anyone may run the export | a.txt:1" in output, output
+    assert "Tree review (%s..%s): 0 draft specs, 0 left to the user" % (after_b[:8], after_c[:8]) in output, output
+    body = open(os.path.join(repo.batch_dir(), "tree-review.md"), encoding="utf-8").read()
+    assert body.count("# Tree review, ") == 2 and "anyone may run the export" in body, body
+    # The second review's fence admits a new draft dated as its prompt says and nothing else: no
+    # other spec of the dir, and not the first review's draft, which the dir held when it started.
+    with open(os.path.join(repo.td, "prompts", "tree-review.tree_review.fence"), encoding="utf-8") as f:
+        fence = {"WF2_ROLE": "tree_review", "WF2_EDIT_ONLY": f.read()}
+    day = re.search(r"specs/(\d{4}-\d\d-\d\d)-<short-slug>", prompts[-1]).group(1)
+
+    def edit(rel, env=fence):
+        return wf2_hooks.denial({"tool_name": "Edit", "cwd": repo.root, "tool_input": {"file_path": os.path.join(repo.root, rel)}}, env)
+    assert edit(".claude/wf/specs/%s-one-home.md" % day) is None, fence
+    assert edit(draft), "an earlier review's draft is out of the next one's reach: %s" % fence
+    assert edit(".claude/wf/specs/HER-1.md"), "a user's spec is out of the reviewer's reach"
+    assert edit("a.txt")
+    # A spec the user wrote the same day has a draft's name: refused by name, whatever its case.
+    held = {"WF2_ROLE": "tree_review", "WF2_EDIT_ONLY": batch.draft_fence(".claude/wf/specs", "2026-01-02", {"2026-01-02-mine.md", "HER-1.md"})}
+    assert edit(".claude/wf/specs/2026-01-02-mine.md", held) and edit(".claude/wf/specs/2026-01-02-Mine.md", held), held
+    assert edit(".claude/wf/specs/2026-01-02-mine-too.md", held) is None and edit(".claude/wf/specs/2026-01-03-new.md", held), held
+    bare = {"WF2_ROLE": "tree_review", "WF2_EDIT_ONLY": batch.draft_fence(".claude/wf/specs", "2026-01-02", {"HER-1.md"})}
+    assert edit(".claude/wf/specs/2026-01-02-new.md", bare) is None and edit(".claude/wf/specs/HER-1.md", bare), bare
+
+
+def test_review_always(td):
+    """review.always reaches a simple run end to end: one that touched a listed path is reviewed and
+    one that did not is closed without a review, in the same batch."""
+    script = {"HER-1": {"build": [build({"sec/grant.txt": "g\n"}, "Add grant")]},
+              "HER-2": {"build": [build({"b.txt": "b\n"}, "Add b")]}}
+    repo = Repo(td, "always", script, slots=1, cfg={"review": {"always": ["sec/**"]}})
+    repo.spec("HER-1")
+    repo.spec("HER-2")
+    r = repo.driver("batch", "--kind", "task", "HER-1", "HER-2", "--slots", "1", "--tier", "simple")
+    assert r.returncode == 0 and "Outcome: done" in r.stdout, r.stdout + r.stderr
+    assert os.path.exists(os.path.join(repo.td, "prompts", "HER-1.review")), "a simple run on a review.always path is reviewed"
+    assert not os.path.exists(os.path.join(repo.td, "prompts", "HER-2.review")), "a simple run elsewhere is not"
+    assert repo.has("sec/grant.txt") and repo.has("b.txt")
 
 
 EPIC_NOTES = ["Note %d: one long line of the epic-wide technical notes, the same for every part." % i for i in range(1, 11)]
@@ -2247,7 +2295,7 @@ def main():
              test_agent_edits_outside, test_agent_moves_head, test_partial_park, test_wave_build_red, test_resume_mid_build,
              test_resume_mid_merge, test_merge_refused, test_dirty_checkout_at_close, test_dirty_slot_leaves_pool, test_stopped_run,
              test_stopped_keeps_slot, test_half_epic_stays, test_retry_rewaves, test_behind_slot_waits, test_fan_epic, test_linear_epic,
-             test_epic_conflict, test_epic_drive, test_tree_review, test_tree_review_edges, test_decompose_trim, test_decompose_split, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
+             test_epic_conflict, test_epic_drive, test_tree_review, test_tree_review_edges, test_review_always, test_decompose_trim, test_decompose_split, test_mixed_batch, test_priority, test_batch_add, test_late_epic, test_resume_queue,
              test_resume_epic, test_epic_dirty_resume, test_unmerged_tip_refused, test_parked_kept, test_agent_commit_not_merged,
              test_ticket_once, test_ticket_failed, test_ticket_shell, test_archive_locked, test_dirty_exempt,
              test_auto_retry, test_yield_task, test_yield_epic, test_live_retry, test_decisions]

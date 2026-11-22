@@ -62,7 +62,8 @@ what to use instead.
 change of who may do what. Report it under `user:` with what a user without the right can do
 today. Who may do what is the user's decision.{rulings}
 
-Write only under `{out}`. Do not edit, stage, commit, reset, switch or push anything, and never
+Write nothing but those drafts, each a new file: what `{out}` already holds is not yours to
+change. Do not edit, stage, commit, reset, switch or push anything, and never
 touch another worktree.
 
 If you are told to wrap up, stop and return what you have.
